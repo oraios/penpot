@@ -12,6 +12,7 @@
    [app.config :as cf]
    [app.main.data.auth :as da]
    [app.main.data.event :as ev]
+   [app.main.data.helpers :as dsh]
    [app.main.data.modal :as modal]
    [app.main.data.nitrate :as dnt]
    [app.main.data.notifications :as ntf]
@@ -65,9 +66,11 @@
 ;; "$cljs$cst$" and "is undefined" or "is null".
 
 (defn stale-asset-error?
-  "Returns true if the error matches the signature of a cross-build
-  module mismatch. Two distinct patterns can appear depending on which
-  cross-module reference is accessed first:
+  "Returns true if the error matches a cross-build module mismatch or
+  a browser failure to load a dynamic import.
+
+  Two mismatch patterns can appear depending on which cross-module
+  reference is accessed first:
 
   1. Keyword constants  – names contain '$cljs$cst$'; these arise when a
      compiled keyword defined in shared.js is absent in the version of
@@ -80,19 +83,22 @@
      instaparse crash: 'Cannot read properties of undefined (reading
      \\'$cljs$core$IFn$_invoke$arity$1$\\')').
 
-  Both patterns are symptoms of the same split-brain deployment
-  scenario (browser has JS chunks from two different builds) and
-  should trigger a hard page reload."
+  Dynamic imports can also fail when a deployment removes the old
+  build's assets. The same browser messages can have other causes;
+  throttled-reload limits repeated reloads."
   [cause]
   (when (some? cause)
     (let [message (ex-message cause)]
       (and (string? message)
-           (or (str/includes? message "$cljs$cst$")
-               (str/includes? message "$cljs$core$I"))
-           (or (str/includes? message "is undefined")
-               (str/includes? message "is null")
-               (str/includes? message "is not a function")
-               (str/includes? message "Cannot read properties of undefined"))))))
+           (or (str/includes? message "Failed to fetch dynamically imported module")
+               (str/includes? message "error loading dynamically imported module")
+               (str/includes? message "Importing a module script failed")
+               (and (or (str/includes? message "$cljs$cst$")
+                        (str/includes? message "$cljs$core$I"))
+                    (or (str/includes? message "is undefined")
+                        (str/includes? message "is null")
+                        (str/includes? message "is not a function")
+                        (str/includes? message "Cannot read properties of undefined"))))))))
 
 (defn exception->error-data
   [cause]
@@ -175,9 +181,10 @@
 (def environment-error-types
   "Error types produced by the environment rather than by an application
   defect: the shared transient transport set (`repo/retryable-types`) plus
-  the nitrate-specific failures."
+  the nitrate-specific failures and the lazy module download failure."
   (into rp/retryable-types #{:nitrate-unavailable
-                             :nitrate-not-configured}))
+                             :nitrate-not-configured
+                             :module-load}))
 
 (defn environment-error?
   [cause]
@@ -437,36 +444,90 @@
                     hint
                     occurrences))))
 
+(def ^:private update-loop-observe-ms
+  "Time the scheduler trips are counted after the first one, so the report
+  tells a loop that goes on (many trips) from a long chain of updates that
+  ends (one trip)."
+  5000)
+
+(def ^:private update-loop-stack-lines
+  "Lines kept from the stack of the last trip."
+  25)
+
 (defonce ^:private update-loop-warned-at
   (volatile! 0))
+
+;; The trips counted since the first one of the current report, or nil
+(defonce ^:private update-loop-run
+  (volatile! nil))
+
+(defn- current-stack
+  []
+  (.-stack (js/Error.)))
+
+(defn- stack-head
+  [stack]
+  (some->> (str/lines stack)
+           (take update-loop-stack-lines)
+           (str/join "\n")))
+
+(defn- report-update-loop
+  []
+  (try
+    (when-let [{:keys [rounds trips stack last-stack events objects]} @update-loop-run]
+      (vreset! update-loop-run nil)
+      (let [cause (ex-info "update loop throttled"
+                           (cond-> {:type :internal
+                                    :code :update-loop-throttled
+                                    :rounds rounds
+                                    :trips trips
+                                    :observed-ms update-loop-observe-ms}
+                             (some? objects)
+                             (assoc :page-objects objects)
+
+                             (some? last-stack)
+                             (assoc :last-trip-stack (stack-head last-stack))))]
+        ;; The trace must show where the first trip happened, not this
+        ;; delayed call.
+        (set! (.-stack cause) stack)
+        (when (seq events)
+          (.set in-flight-by-cause cause (in-flight-lines events)))
+        (submit-report :event-name "unhandled-exception"
+                       :hint (ex-message cause)
+                       :report (fn [] (generate-report cause))
+                       :cause cause)))
+    (catch :default _
+      nil)))
 
 (defn on-update-loop
   "Handler for the rumext update scheduler trips: logs the throttled
   update loop and reports it as an unhandled exception with the events
-  being processed, at most once per `report-window-ms`. Runs inside store
-  watchers and effect bodies, so it never throws."
+  being processed, at most once per `report-window-ms`. The report waits
+  `update-loop-observe-ms` and counts the trips meanwhile. Runs inside
+  store watchers and effect bodies, so it never throws."
   [{:keys [rounds]}]
   (try
-    (let [now (inst-ms (ct/now))]
-      (when (>= (- now @update-loop-warned-at) report-window-ms)
-        (vreset! update-loop-warned-at now)
-        (let [events (ptk/in-flight-events st/state)
-              cause  (ex-info "update loop throttled"
-                              {:type :internal
-                               :code :update-loop-throttled
-                               :rounds rounds})]
-          (.warn js/console "[update-scheduler] update loop throttled; in-flight events:"
-                 (into-array (map ptk/repr-event events)))
-          (when (seq events)
-            (.set in-flight-by-cause cause (in-flight-lines events)))
-          ;; Report outside the loop that tripped the scheduler, as an
-          ;; unhandled exception: a throttled loop is an application defect,
-          ;; so it must reach the error reports and alerts, not only audit.
-          (ts/schedule
-           #(submit-report :event-name "unhandled-exception"
-                           :hint (ex-message cause)
-                           :report (fn [] (generate-report cause))
-                           :cause cause)))))
+    (if (some? @update-loop-run)
+      (vswap! update-loop-run #(-> %
+                                   (update :trips inc)
+                                   (assoc :last-stack (current-stack))))
+      (let [now (inst-ms (ct/now))]
+        (when (>= (- now @update-loop-warned-at) report-window-ms)
+          (vreset! update-loop-warned-at now)
+          (let [events (ptk/in-flight-events st/state)]
+            (.warn js/console "[update-scheduler] update loop throttled; in-flight events:"
+                   (into-array (map ptk/repr-event events)))
+            (vreset! update-loop-run
+                     {:rounds rounds
+                      :trips 1
+                      :stack (current-stack)
+                      :events events
+                      :objects (some-> (dsh/lookup-page-objects @st/state) count)})
+            ;; Report outside the loop that tripped the scheduler, as an
+            ;; unhandled exception: a throttled loop is an application
+            ;; defect, so it must reach the error reports and alerts, not
+            ;; only audit.
+            (ts/schedule update-loop-observe-ms report-update-loop)))))
     (catch :default _
       nil)))
 
@@ -945,6 +1006,18 @@
       (st/async-emit! (rt/assign-exception (assoc error :type :sso-error)))
       (st/async-emit! (rt/assign-exception error)))
 
+    (= code :referential-integrity)
+    ;; A rejected local change: validating the shapes of the commit found
+    ;; referential integrity errors, so applying it locally aborted. Keep the
+    ;; app running and tell the user; the edit was not applied. Report it as
+    ;; unhandled too, so the validation details reach the internal reports.
+    (let [message (tr "errors.referential-integrity")]
+      (flash :cause (get error ::instance)
+             :type :unhandled
+             :hint message
+             :timeout nil
+             :report-link? true))
+
     :else
     (st/async-emit! (rt/assign-exception error))))
 
@@ -1132,6 +1205,24 @@
                (and (some? (seq frames))
                     (not (some located-frame? frames))))))))
 
+;; Inkeep's widget throws the same readonly-property failure in Safari and
+;; Chrome, but each browser gives it a different message and stack format.
+(def ^:private inkeep-readonly-messages
+  #{"Attempted to assign to readonly property."
+    "Cannot assign to read only property 'constructor' of object '[object Object]'"})
+
+(def ^:private inkeep-insert-before-frame-rx
+  #"^(?:insertBefore@https://unpkg\.com/@inkeep/cxkit-js@0\.5\.119/dist/embed\.js:\d+:\d+|at Object\.insertBefore \(https://unpkg\.com/@inkeep/cxkit-js@0\.5\.119/dist/embed\.js:\d+:\d+\))$")
+
+(defn- inkeep-readonly-error?
+  [cause]
+  (let [stack (.-stack ^js cause)]
+    (and (= (.-name ^js cause) "TypeError")
+         (contains? inkeep-readonly-messages (ex-message cause))
+         (string? stack)
+         (boolean (some->> (first (stack-frames stack))
+                           (re-find inkeep-insert-before-frame-rx))))))
+
 (defn is-ignorable-exception?
   "True when the error is known to be harmless (browser extensions, injected
    third-party code, analytics, React/extension DOM conflicts, etc.) and
@@ -1141,6 +1232,7 @@
     (or (from-extension? cause)
         (from-posthog? cause)
         (from-injected-code? cause)
+        (inkeep-readonly-error? cause)
         (= message "Possible side-effect in debug-evaluate")
         (= message "Unexpected end of input")
         (str/starts-with? message "invalid props on component")
@@ -1199,14 +1291,13 @@
     (catch :default _
       false)))
 
-(defonce uncaught-error-handler
+(defn install-uncaught-error-handler
+  "Install global error listeners and return a function that removes them."
+  []
   (letfn [(on-unhandled-error [event]
             (.preventDefault ^js event)
             (when-let [cause (unchecked-get event "error")]
               (cond
-                (stale-asset-error? cause)
-                (cf/throttled-reload :reason (ex-message cause))
-
                 ;; Plugin errors: log to console and ignore
                 (from-plugin? cause)
                 (ex/print-throwable cause :prefix "Plugin Error")
@@ -1214,6 +1305,9 @@
                 ;; Other ignorable exceptions: ignore silently
                 (is-ignorable-exception? cause)
                 nil
+
+                (stale-asset-error? cause)
+                (cf/throttled-reload :reason (ex-message cause))
 
                 ;; Raw fetch failures: connectivity, not a crash
                 (http/network-failure? cause)
@@ -1235,9 +1329,6 @@
             (.preventDefault ^js event)
             (when-let [cause (unchecked-get event "reason")]
               (cond
-                (stale-asset-error? cause)
-                (cf/throttled-reload :reason (ex-message cause))
-
                 ;; Plugin errors: log to console and ignore
                 (from-plugin? cause)
                 (ex/print-throwable cause :prefix "Plugin Error")
@@ -1245,6 +1336,9 @@
                 ;; Other ignorable exceptions: ignore silently
                 (is-ignorable-exception? cause)
                 nil
+
+                (stale-asset-error? cause)
+                (cf/throttled-reload :reason (ex-message cause))
 
                 ;; Raw fetch failures: connectivity, not a crash
                 (http/network-failure? cause)
@@ -1266,3 +1360,6 @@
     (fn []
       (.removeEventListener g/window "error" on-unhandled-error)
       (.removeEventListener g/window "unhandledrejection" on-unhandled-rejection))))
+
+(defonce uncaught-error-handler
+  (install-uncaught-error-handler))

@@ -17,6 +17,7 @@
    [app.main.data.plugins :as dp]
    [app.main.data.workspace :as dw]
    [app.main.data.workspace.versions :as dwv]
+   [app.main.refs :as refs]
    [app.main.repo :as rp]
    [app.main.store :as st]
    [app.main.worker :as mw]
@@ -181,7 +182,7 @@
     :validate
     (fn []
       (let [file      (u/locate-file id)
-            libraries (get @st/state :files)]
+            libraries (refs/select-libraries (:files @st/state) id)]
         (try
           (->> (cfv/validate-file file libraries)
                (map (fn [{:keys [code hint shape-id page-id]}]
@@ -333,7 +334,11 @@
                     (rx/take 1)
                     (rx/map #(js/Uint8Array. (:body %)))
                     (rx/tap #(st/emit! (se/event plugin-id "export-binary-files" :format format :type type)))
-                    (rx/subs! resolve reject))))))))
+                    ;; A worker error reply completes with no value; a
+                    ;; settled promise ignores the late reject.
+                    (rx/subs! resolve reject
+                              #(reject (ex-info "cannot export file"
+                                                {:type :export-file}))))))))))
     :findVersions
     (fn [criteria]
       (let [user (obj/get criteria "createdBy" nil)]

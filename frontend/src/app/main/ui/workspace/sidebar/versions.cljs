@@ -17,9 +17,9 @@
    [app.main.refs :as refs]
    [app.main.store :as st]
    [app.main.ui.components.dropdown :refer [dropdown]]
-   [app.main.ui.components.select :refer [select]]
    [app.main.ui.dashboard.subscription :refer [get-subscription-type]]
    [app.main.ui.ds.buttons.icon-button :refer [icon-button*]]
+   [app.main.ui.ds.controls.select :refer [select*]]
    [app.main.ui.ds.foundations.assets.icon :as i]
    [app.main.ui.ds.product.cta :refer [cta*]]
    [app.main.ui.ds.product.empty-state :refer [empty-state*]]
@@ -34,6 +34,10 @@
 
 (def ^:private versions
   (l/derived :workspace-versions st/state))
+
+(def menu-open-ref
+  "True while a menu in the History tab is open."
+  (l/derived #(some? (:menu %)) versions))
 
 (defn- get-versions-stored-days
   [team profile]
@@ -128,6 +132,15 @@
   [id]
   (st/emit! (dwv/unlock-version id)))
 
+(defn- use-menu-tracking
+  "Record the menu `id` as the open menu of the panel while `open` is
+  true, so the panel leaves the next Escape to it."
+  [id open]
+  (mf/with-effect [id open]
+    (when ^boolean open
+      (st/emit! (dwv/open-menu id))
+      #(st/emit! (dwv/close-menu id)))))
+
 (mf/defc version-entry*
   {::mf/private true}
   [{:keys [entry current-profile on-preview on-restore on-delete on-rename on-lock on-unlock on-edit on-cancel-edit is-editing]}]
@@ -135,6 +148,9 @@
         profiles   (mf/deref refs/profiles)
 
         created-by (get profiles (:profile-id entry))
+
+        entry-ref        (mf/use-ref nil)
+        restore-focus-ref (mf/use-ref false)
 
         on-open-menu
         (mf/use-fn #(reset! show-menu? true))
@@ -199,13 +215,40 @@
          (fn [event]
            (cond
              (kbd/enter? event)
-             (on-name-input-blur event)
+             (do
+               ;; Focus moves to the menu button while this key is
+               ;; still being handled; without this, the rest of the
+               ;; Enter press would activate the button and open the
+               ;; menu again.
+               (dom/prevent-default event)
+               (mf/set-ref-val! restore-focus-ref true)
+               (on-name-input-blur event))
 
              (kbd/esc? event)
              (when (fn? on-cancel-edit)
+               ;; This Escape only cancels the rename; keep it from the
+               ;; History panel, which would close on it.
+               (dom/stop-propagation event)
+               (mf/set-ref-val! restore-focus-ref true)
                (on-cancel-edit (:id entry) event)))))]
 
-    [:li {:class (stl/css :version-entry-wrap)}
+    (use-menu-tracking (:id entry) @show-menu?)
+
+    ;; Ending the rename from the keyboard removes the focused input and
+    ;; leaves focus on the body, outside the History panel, where the
+    ;; next Escape would not reach it. Give focus back to the menu button
+    ;; that started the rename. It runs once the input is gone, so its
+    ;; blur handler cannot rename again.
+    (mf/with-effect [is-editing]
+      (when (and (not ^boolean is-editing)
+                 ^boolean (mf/ref-val restore-focus-ref))
+        (mf/set-ref-val! restore-focus-ref false)
+        (some-> (mf/ref-val entry-ref)
+                (dom/query "button")
+                (dom/focus!))))
+
+    [:li {:ref entry-ref
+          :class (stl/css :version-entry-wrap)}
      [:> milestone* {:label (:label entry)
                      :profile created-by
                      :editing is-editing
@@ -301,6 +344,8 @@
                     :snapshot (:id snapshot)
                     :offset offset))))]
 
+    (use-menu-tracking (:snapshot @open-menu*) (some? @open-menu*))
+
     [:li {:ref entry-ref :class (stl/css :version-entry-wrap)}
      [:> milestone-group*
       {:label (let [day (ct/format-inst (:created-at entry) :localized-date)]
@@ -331,7 +376,11 @@
         (tr "workspace.versions.button.pin")]]]]))
 
 (mf/defc versions-toolbox*
-  []
+  "History tab of the panel. `on-filter-close` is called when Escape
+  closes the author filter list, so the panel can take the focus back
+  and receive the next Escape. A list closed by a choice keeps the focus
+  on the filter."
+  [{:keys [on-filter-close]}]
   (let [profiles (mf/deref refs/profiles)
         profile  (mf/deref refs/profile)
         team     (mf/deref refs/team)
@@ -389,37 +438,63 @@
 
         on-change-filter
         (mf/use-fn
-         (fn [filter-value]
-           (cond
-             (= :all filter-value)
-             (st/emit! (dwv/update-versions-state {:filter nil}))
+         (mf/deps profile)
+         (fn [id]
+           (case id
+             "all" (st/emit! (dwv/update-versions-state {:filter nil}))
+             "own" (st/emit! (dwv/update-versions-state {:filter (:id profile)}))
+             (st/emit! (dwv/update-versions-state {:filter (uuid/parse id)})))))
 
-             (= :own filter-value)
-             (st/emit! (dwv/update-versions-state {:filter (:id profile)}))
+        ;; Whether the last key pressed on the filter was Escape
+        filter-escape-ref
+        (mf/use-ref false)
 
-             :else
-             (st/emit! (dwv/update-versions-state {:filter filter-value})))))
+        on-filter-key-down
+        (mf/use-fn
+         (fn [event]
+           (mf/set-ref-val! filter-escape-ref (kbd/esc? event))))
+
+        on-filter-open-change
+        (mf/use-fn
+         (mf/deps on-filter-close)
+         (fn [open]
+           (if ^boolean open
+             (st/emit! (dwv/open-menu :filter))
+             (do
+               (st/emit! (dwv/close-menu :filter))
+               (when (and (fn? on-filter-close)
+                          (mf/ref-val filter-escape-ref))
+                 (on-filter-close))))
+           (mf/set-ref-val! filter-escape-ref false)))
+
+        selected-filter
+        (let [filter-id (:filter state)]
+          (cond
+            (nil? filter-id) "all"
+            (= filter-id (:id profile)) "own"
+            :else (str filter-id)))
 
         options
-        (mf/with-memo [users profile]
+        (mf/with-memo [users profile profiles]
           (let [current-profile-id (get profile :id)]
-            (into [{:value :all :label (tr "workspace.versions.filter.all")}
-                   {:value :own :label (tr "workspace.versions.filter.mine")}]
+            (into [{:id "all" :label (tr "workspace.versions.filter.all")}
+                   {:id "own" :label (tr "workspace.versions.filter.mine")}]
                   (keep (fn [id]
                           (when (not= id current-profile-id)
                             (when-let [fullname (-> profiles (get id) (get :fullname))]
-                              {:value id :label (tr "workspace.versions.filter.user" fullname)}))))
+                              {:id (str id) :label (tr "workspace.versions.filter.user" fullname)}))))
                   users)))]
 
     (mf/with-effect []
       (st/emit! (dwv/init-versions-state)))
 
     [:div {:class (stl/css :version-toolbox)}
-     [:& select
-      {:default-value :all
-       :aria-label (tr "workspace.versions.filter.label")
-       :options options
-       :on-change on-change-filter}]
+     [:div {:on-key-down-capture on-filter-key-down}
+      [:> select* {:default-selected selected-filter
+                   :aria-label (tr "workspace.versions.filter.label")
+                   :options options
+                   :on-change on-change-filter
+                   :on-open-change on-filter-open-change}]]
 
      (cond
        (= status :loading)

@@ -8,11 +8,13 @@
   (:require
    [app.common.files.changes-builder :as pcb]
    [app.common.logic.shapes :as cls]
+   [app.common.test-helpers.components :as thc]
    [app.common.test-helpers.compositions :as tho]
    [app.common.test-helpers.files :as thf]
    [app.common.test-helpers.ids-map :as thi]
    [app.common.test-helpers.shapes :as ths]
    [app.common.test-helpers.tokens :as tht]
+   [app.common.test-helpers.variants :as thv]
    [app.common.types.tokens-lib :as ctob]
    [app.common.types.tokens-status :as ctos]
    [app.common.uuid :as uuid]
@@ -217,3 +219,200 @@
     (t/is (nil? (:layout-item-min-w circle')))
     (t/is (nil? (:layout-item-absolute circle')))
     (t/is (nil? (:layout-item-z-index circle')))))
+
+(defn- add-row-board
+  [file label & {:as attrs}]
+  (tho/add-frame file label
+                 (merge {:layout                 :flex
+                         :layout-flex-dir        :row
+                         :layout-gap-type        :multiple
+                         :layout-gap             {:row-gap 0 :column-gap 0}
+                         :layout-align-items     :start
+                         :layout-justify-content :start
+                         :layout-align-content   :stretch
+                         :layout-wrap-type       :nowrap
+                         :layout-padding-type    :simple
+                         :layout-padding         {:p1 0 :p2 0 :p3 0 :p4 0}}
+                        attrs)))
+
+(defn- relocate
+  [file parent-id to-index ids]
+  (let [page    (thf/current-page file)
+        changes (cls/generate-relocate (-> (pcb/empty-changes nil)
+                                           (pcb/with-page-id (:id page))
+                                           (pcb/with-objects (:objects page)))
+                                       parent-id
+                                       to-index
+                                       ids)]
+    (thf/apply-changes file changes)))
+
+(t/deftest test-relocate-fill-shape-into-hug-board-fixes-the-shape
+  (let [;; ==== Setup
+        file  (-> (thf/sample-file :file1)
+                  (add-row-board :hug
+                                 :width 32 :height 40
+                                 :layout-item-h-sizing :auto
+                                 :layout-item-v-sizing :fix)
+                  (ths/add-sample-shape :inside :parent-label :hug
+                                        :width 32 :height 40
+                                        :layout-item-h-sizing :fix
+                                        :layout-item-v-sizing :fix)
+                  (ths/add-sample-shape :arriving
+                                        :width 32 :height 16
+                                        :layout-item-h-sizing :fill
+                                        :layout-item-v-sizing :fix))
+
+        ;; ==== Action
+        file' (relocate file (thi/id :hug) 0 #{(thi/id :arriving)})
+
+        ;; ==== Check
+        arriving' (ths/get-shape file' :arriving)
+        hug'      (ths/get-shape file' :hug)]
+
+    (t/is (= (thi/id :hug) (:parent-id arriving')))
+    (t/is (= :fix (:layout-item-h-sizing arriving')))
+    (t/is (= 32 (:width arriving')))
+    (t/is (= :auto (:layout-item-h-sizing hug')))))
+
+(t/deftest test-relocate-fill-shape-into-fixed-board-keeps-the-fill
+  (let [file  (-> (thf/sample-file :file1)
+                  (add-row-board :fixed
+                                 :width 100 :height 40
+                                 :layout-item-h-sizing :fix
+                                 :layout-item-v-sizing :fix)
+                  (ths/add-sample-shape :arriving
+                                        :width 32 :height 16
+                                        :layout-item-h-sizing :fill
+                                        :layout-item-v-sizing :fix))
+        file' (relocate file (thi/id :fixed) 0 #{(thi/id :arriving)})]
+
+    (t/is (= :fill (:layout-item-h-sizing (ths/get-shape file' :arriving))))
+    (t/is (= :fix (:layout-item-h-sizing (ths/get-shape file' :fixed))))))
+
+(t/deftest test-relocate-last-sizing-child-out-of-hug-board-fixes-the-board
+  (let [file  (-> (thf/sample-file :file1)
+                  (add-row-board :hug
+                                 :width 64 :height 40
+                                 :layout-item-h-sizing :auto
+                                 :layout-item-v-sizing :fix)
+                  (ths/add-sample-shape :leaving :parent-label :hug
+                                        :width 32 :height 40
+                                        :layout-item-h-sizing :fix
+                                        :layout-item-v-sizing :fix)
+                  (ths/add-sample-shape :staying :parent-label :hug
+                                        :width 32 :height 40
+                                        :layout-item-h-sizing :fill
+                                        :layout-item-v-sizing :fix))
+        file' (relocate file uuid/zero 0 #{(thi/id :leaving)})]
+
+    (t/is (= :fix (:layout-item-h-sizing (ths/get-shape file' :hug))))
+    (t/is (= :fill (:layout-item-h-sizing (ths/get-shape file' :staying))))))
+
+(t/deftest test-relocate-last-sizing-child-out-of-hug-grid-fixes-the-board
+  (let [file  (-> (thf/sample-file :file1)
+                  (tho/add-frame :hug
+                                 :x 0 :y 0 :width 64 :height 40
+                                 :layout :grid
+                                 :layout-grid-dir :row
+                                 :layout-grid-columns [{:type :flex :value 1}
+                                                       {:type :flex :value 1}]
+                                 :layout-grid-rows [{:type :flex :value 1}]
+                                 :layout-grid-cells {}
+                                 :layout-item-h-sizing :auto
+                                 :layout-item-v-sizing :fix)
+                  (ths/add-sample-shape :leaving :parent-label :hug
+                                        :width 32 :height 40
+                                        :layout-item-h-sizing :fix
+                                        :layout-item-v-sizing :fix)
+                  (ths/add-sample-shape :staying :parent-label :hug
+                                        :width 32 :height 40
+                                        :layout-item-h-sizing :fill
+                                        :layout-item-v-sizing :fix))
+        file' (relocate file uuid/zero 0 #{(thi/id :leaving)})]
+    (t/is (= :fix (:layout-item-h-sizing (ths/get-shape file' :hug))))
+    (t/is (= :fill (:layout-item-h-sizing (ths/get-shape file' :staying))))))
+
+(t/deftest test-relocate-inside-the-same-hug-board-keeps-the-sizing
+  (let [file  (-> (thf/sample-file :file1)
+                  (add-row-board :hug
+                                 :width 64 :height 40
+                                 :layout-item-h-sizing :auto
+                                 :layout-item-v-sizing :fix)
+                  (ths/add-sample-shape :first :parent-label :hug
+                                        :width 32 :height 40
+                                        :layout-item-h-sizing :fix
+                                        :layout-item-v-sizing :fix)
+                  (ths/add-sample-shape :second :parent-label :hug
+                                        :width 32 :height 40
+                                        :layout-item-h-sizing :fix
+                                        :layout-item-v-sizing :fix))
+        file' (relocate file (thi/id :hug) 2 #{(thi/id :first)})]
+
+    (t/is (= :auto (:layout-item-h-sizing (ths/get-shape file' :hug))))
+    (t/is (= :fix (:layout-item-h-sizing (ths/get-shape file' :first))))))
+
+(defn- relocate-changes
+  [file shape-label parent-label]
+  (let [page (thf/current-page file)]
+    (cls/generate-relocate (-> (pcb/empty-changes nil)
+                               (pcb/with-page-id (:id page))
+                               (pcb/with-library-data (:data file))
+                               (pcb/with-objects (:objects page)))
+                           (thi/id parent-label)
+                           0
+                           #{(thi/id shape-label)})))
+
+(defn- add-two-variants
+  [file]
+  (-> file
+      (thv/add-variant :v01 :c01 :m01 :c02 :m02)
+      (thv/add-variant :v02 :c03 :m03 :c04 :m04)
+      (ths/update-shape :v02 :name "Other")
+      (ths/update-shape :m03 :name "Other")
+      (ths/update-shape :m04 :name "Other")
+      (thc/update-component :c03 {:name "Other"})
+      (thc/update-component :c04 {:name "Other"})))
+
+(t/deftest test-relocate-component-into-variant-validates-container
+  (let [;; ==== Setup
+        file    (-> (thf/sample-file :file1)
+                    (thv/add-variant :v01 :c01 :m01 :c02 :m02)
+                    (tho/add-simple-component :c03 :m03 :r03))
+        page    (thf/current-page file)
+
+        ;; ==== Action
+        changes (relocate-changes file :m03 :v01)
+        file'   (thf/apply-changes file changes)]
+
+    ;; ==== Check
+    (t/is (= (thi/id :v01) (:variant-id (ths/get-shape file' :m03))))
+    (t/is (thf/validates-shapes-last? changes (:id page) [(thi/id :v01)]))))
+
+(t/deftest test-relocate-variant-into-other-variant-validates-both-containers
+  (let [;; ==== Setup
+        file    (add-two-variants (thf/sample-file :file1))
+        page    (thf/current-page file)
+
+        ;; ==== Action
+        changes (relocate-changes file :m01 :v02)
+        file'   (thf/apply-changes file changes)]
+
+    ;; ==== Check
+    (t/is (= (thi/id :v02) (:variant-id (ths/get-shape file' :m01))))
+    (t/is (thf/validates-shapes-last? changes (:id page) [(thi/id :v01) (thi/id :v02)]))))
+
+(t/deftest test-relocate-variant-out-validates-old-container
+  (let [;; ==== Setup
+        file    (-> (thf/sample-file :file1)
+                    (thv/add-variant :v01 :c01 :m01 :c02 :m02)
+                    (tho/add-frame :frame1))
+        page    (thf/current-page file)
+
+        ;; ==== Action
+        changes (relocate-changes file :m01 :frame1)
+        file'   (thf/apply-changes file changes)]
+
+    ;; ==== Check
+    (t/is (nil? (:variant-id (ths/get-shape file' :m01))))
+    (t/is (thf/validates-shapes-last? changes (:id page) [(thi/id :v01)]))))
+

@@ -21,6 +21,7 @@
    [common-tests.data-macros-test]
    [common-tests.data-test]
    [common-tests.exceptions-test]
+   [common-tests.features-test]
    [common-tests.files-builder-test]
    [common-tests.files-changes-test]
    [common-tests.files-migrations-0025-test]
@@ -32,10 +33,13 @@
    [common-tests.files-migrations-0037-test]
    [common-tests.files-migrations-0038-test]
    [common-tests.files-migrations-0039-test]
+   [common-tests.files-migrations-0040-test]
+   [common-tests.files-migrations-0041-test]
    [common-tests.files-migrations-test]
    [common-tests.files.changes-builder-test]
    [common-tests.files.comp-processors-test]
    [common-tests.files.helpers-test]
+   [common-tests.files.indices-test]
    [common-tests.files.page-diff-test]
    [common-tests.files.repair-test]
    [common-tests.files.shapes-builder-test]
@@ -46,6 +50,7 @@
    [common-tests.geom-align-test]
    [common-tests.geom-bounds-layout-nil-test]
    [common-tests.geom-bounds-map-test]
+   [common-tests.geom-flex-layout-reflow-test]
    [common-tests.geom-flex-layout-test]
    [common-tests.geom-grid-layout-test]
    [common-tests.geom-grid-test]
@@ -71,6 +76,7 @@
    [common-tests.helpers-test]
    [common-tests.logging-test]
    [common-tests.logic.chained-propagation-test]
+   [common-tests.logic.collapsed-layout-test]
    [common-tests.logic.comp-creation-test]
    [common-tests.logic.comp-detach-with-nested-test]
    [common-tests.logic.comp-flex-interactions-test]
@@ -82,16 +88,20 @@
    [common-tests.logic.comp-touched-test]
    [common-tests.logic.copying-and-duplicating-test]
    [common-tests.logic.duplicated-pages-test]
+   [common-tests.logic.main-structure-propagation-test]
    [common-tests.logic.move-shapes-test]
    [common-tests.logic.multiple-nesting-levels-test]
+   [common-tests.logic.relocate-invalid-move-test]
    [common-tests.logic.swap-and-reset-test]
    [common-tests.logic.swap-as-override-test]
+   [common-tests.logic.swap-in-main-test]
    [common-tests.logic.swap-keeps-id-test]
    [common-tests.logic.swap-missing-library-test]
    [common-tests.logic.text-sync-test]
    [common-tests.logic.text-touched-test]
    [common-tests.logic.token-apply-test]
    [common-tests.logic.token-test]
+   [common-tests.logic.variant-properties-test]
    [common-tests.logic.variants-paste-test]
    [common-tests.logic.variants-reparent-test]
    [common-tests.logic.variants-switch-test]
@@ -121,6 +131,7 @@
    [common-tests.types.modifiers-test]
    [common-tests.types.objects-map-test]
    [common-tests.types.organization-test]
+   [common-tests.types.page-test]
    [common-tests.types.path-data-test]
    [common-tests.types.plugins-test]
    [common-tests.types.shape-decode-encode-test]
@@ -128,6 +139,7 @@
    [common-tests.types.shape-layout-test]
    [common-tests.types.shape-test]
    [common-tests.types.stroke-test]
+   [common-tests.types.team-test]
    [common-tests.types.text-test]
    [common-tests.types.token-test]
    [common-tests.types.tokens-lib-test]
@@ -135,6 +147,7 @@
    [common-tests.types.tokens-status-test]
    [common-tests.types.variant-test]
    [common-tests.undo-stack-test]
+   [common-tests.uri-test]
    [common-tests.uuid-test]
    [common-tests.variant-test]))
 
@@ -147,6 +160,7 @@
    'common-tests.data-macros-test
    'common-tests.data-test
    'common-tests.exceptions-test
+   'common-tests.features-test
    'common-tests.files-builder-test
    #?(:cljs 'common-tests.fonts-test)
    #?(:cljs 'common-tests.render-wasm.modifiers-test)
@@ -160,10 +174,13 @@
    'common-tests.files-migrations-0037-test
    'common-tests.files-migrations-0038-test
    'common-tests.files-migrations-0039-test
+   'common-tests.files-migrations-0040-test
+   'common-tests.files-migrations-0041-test
    'common-tests.files-migrations-test
    'common-tests.files.changes-builder-test
    'common-tests.files.comp-processors-test
    'common-tests.files.helpers-test
+   'common-tests.files.indices-test
    'common-tests.files.page-diff-test
    'common-tests.files.repair-test
    'common-tests.files.shapes-builder-test
@@ -175,6 +192,7 @@
    'common-tests.geom-bounds-layout-nil-test
    'common-tests.geom-bounds-map-test
    'common-tests.geom-flex-layout-test
+   'common-tests.geom-flex-layout-reflow-test
    'common-tests.geom-grid-layout-test
    'common-tests.geom-grid-test
    'common-tests.geom-image-bounds-resize-test
@@ -199,6 +217,7 @@
    'common-tests.helpers-test
    'common-tests.logging-test
    'common-tests.logic.chained-propagation-test
+   'common-tests.logic.collapsed-layout-test
    'common-tests.logic.comp-creation-test
    'common-tests.logic.comp-detach-with-nested-test
    'common-tests.logic.comp-flex-interactions-test
@@ -210,10 +229,13 @@
    'common-tests.logic.comp-touched-test
    'common-tests.logic.copying-and-duplicating-test
    'common-tests.logic.duplicated-pages-test
+   'common-tests.logic.main-structure-propagation-test
    'common-tests.logic.move-shapes-test
    'common-tests.logic.multiple-nesting-levels-test
+   'common-tests.logic.relocate-invalid-move-test
    'common-tests.logic.swap-and-reset-test
    'common-tests.logic.swap-as-override-test
+   'common-tests.logic.swap-in-main-test
    'common-tests.logic.swap-keeps-id-test
    'common-tests.logic.swap-missing-library-test
    'common-tests.logic.text-sync-test
@@ -222,9 +244,11 @@
    'common-tests.logic.token-test
    'common-tests.logic.variants-paste-test
    'common-tests.logic.variants-reparent-test
+   'common-tests.logic.variant-properties-test
    'common-tests.logic.variants-switch-test
    'common-tests.logic.variants-test
    'common-tests.math-test
+   'common-tests.types.variant-test
    'common-tests.media-test
    'common-tests.path-names-test
    'common-tests.path-names-tree-test
@@ -249,6 +273,7 @@
    'common-tests.types.modifiers-test
    'common-tests.types.objects-map-test
    'common-tests.types.organization-test
+   'common-tests.types.page-test
    'common-tests.types.path-data-test
    'common-tests.types.plugins-test
    'common-tests.types.shape-decode-encode-test
@@ -256,6 +281,7 @@
    'common-tests.types.shape-layout-test
    'common-tests.types.shape-test
    'common-tests.types.stroke-test
+   'common-tests.types.team-test
    'common-tests.types.text-test
    'common-tests.types.token-test
    'common-tests.types.tokens-lib-test
@@ -263,6 +289,7 @@
    'common-tests.types.tokens-status-test
    'common-tests.types.variant-test
    'common-tests.undo-stack-test
+   'common-tests.uri-test
    'common-tests.uuid-test
    'common-tests.variant-test])
 

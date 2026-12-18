@@ -309,7 +309,7 @@
   [{:keys [::db/conn ::timestamp] :as cfg}
    {:keys [profile-id file team features changes commits session-id skip-validate] :as params}]
 
-  (fdata/with-tracked-pointers cfg (:id file)
+  (fdata/with-tracked-pointers cfg
 
     (let [file (assoc file :features
                       (-> features
@@ -521,10 +521,9 @@
   same transaction); nothing is written to `file_data` here."
 
   [cfg {:keys [id] :as file} update-fn & args]
-  (let [file (update file :data (fn [data]
-                                  (-> data
-                                      (blob/decode)
-                                      (assoc :id id))))
+  ;; 2.20 only: decode legacy pointers with their owning file id on saves.
+  (let [file (-> (fdata/decode-file-data cfg file)
+                 (update :data assoc :id id))
         libs (delay (bfc/get-resolved-file-libraries cfg file))
 
         need-migration?
@@ -533,26 +532,34 @@
         take-snapshot?
         (take-snapshot? file)
 
+        ;; Captured before anything mutates the data so pages that remain
+        ;; value-equal can keep their original fragment ids. Nothing is
+        ;; loaded here.
+        original
+        (fdata/original-pointers (:data file))
+
         ;; Attach the snapshot before migrating: a migration can rebuild a
         ;; page and give its PointerMap a new id with `modified?` set, and a
         ;; snapshot taken after that would keep the very pointer the save
         ;; then rewrites, ending up with post-save content.
-        ;;
-        ;; For avoid unnecesary overhead of creating multiple
-        ;; pointers and handly internally with objects map in their
-        ;; worst case (when probably all shapes and all pointers
-        ;; will be readed in any case), we just realize/resolve them
-        ;; before applying the migration to the file
         file
         (cond-> file
-          ;; need-migration?
-          ;; (->> (fdata/realize cfg))
-
           take-snapshot?
-          (->> (attach-snapshot))
+          (->> (attach-snapshot)))
 
-          need-migration?
-          (fmg/migrate-file libs))]
+        ;; A migration may create modified pointers that reattach-unchanged
+        ;; discards. Do not track those intermediate pointers; encode-file
+        ;; tracks the pointers that remain in the final data.
+        file
+        (if need-migration?
+          (fdata/with-untracked
+            (fmg/migrate-file file libs))
+          file)
+
+        file
+        (if need-migration?
+          (fdata/reattach-unchanged original file)
+          file)]
 
     (apply update-fn cfg file args)))
 
@@ -595,7 +602,7 @@
   "Validates the entities `changes` affect and the schema of the data they
   modify."
   [cfg file libs changes skip-validate]
-  (binding [pmap/*tracked* nil]
+  (fdata/with-untracked
     (when (contains? cf/flags :soft-file-validation)
       (with-validation-timing cfg :soft-validate-affected-ms "soft-validate-affected"
         (soft-validate-file! file libs changes)))
@@ -657,9 +664,10 @@
     (some-> (get-debug-fault changes) (raise-debug-fault)))
   (let [file (with-validation-timing cfg :process-changes-ms "process-changes"
                (update file :data (fn [data]
-                                    (-> data
-                                        (cpc/process-changes changes)
-                                        (d/without-nils)))))]
+                                    (binding [cpc/*reject-invalid-moves* true]
+                                      (-> data
+                                          (cpc/process-changes changes)
+                                          (d/without-nils))))))]
     (validate-file cfg file libs changes skip-validate)
     file))
 
@@ -695,7 +703,7 @@
   `changes` touch, before they are applied."
   [file libs changes skip-validate]
   (try
-    (binding [pmap/*tracked* nil]
+    (fdata/with-untracked
       (when (and (contains? cf/flags :file-validation)
                  (not skip-validate))
         (val/validate-file-affected! file libs changes))
@@ -808,7 +816,7 @@
   (let [libs (or libs {})]
     (try
       (let [pre-errors
-            (binding [pmap/*tracked* nil]
+            (fdata/with-untracked
               (val/validate-file-affected original libs changes))]
 
         (when (empty? pre-errors)
@@ -821,7 +829,7 @@
                 (cfr/repair-file-until-valid
                  original libs
                  (fn [file applied]
-                   (binding [pmap/*tracked* nil]
+                   (fdata/with-untracked
                      (val/validate-file-affected file libs (into applied changes))))
                  :initial-errors pre-errors))
 
@@ -835,12 +843,13 @@
           (let [repaired (with-validation-timing cfg :reprocess-changes-ms "reprocess-changes"
                            (update (:file result) :data
                                    (fn [data]
-                                     (-> data
-                                         (cpc/process-changes changes)
-                                         (d/without-nils)))))
+                                     (binding [cpc/*reject-invalid-moves* true]
+                                       (-> data
+                                           (cpc/process-changes changes)
+                                           (d/without-nils))))))
                 scope    (into repair-changes changes)]
 
-            (binding [pmap/*tracked* nil]
+            (fdata/with-untracked
               (val/validate-file-affected! repaired libs scope)
 
               (when (contains? cf/flags :file-schema-validation)
@@ -982,9 +991,17 @@
        (mapv (fn [row]
                (update row :changes blob/decode)))))
 
+(defn- broadcast-changes
+  "The changes to send to peers. The frontend-only `:validate-shapes` change
+  is stored with the revision but must not reach other sessions: they would
+  run it against their own libraries and pending commits, and could drop the
+  remote change."
+  [changes]
+  (vec (cpc/skip-validate-changes changes)))
+
 (defn- send-repair-notifications
   [cfg {:keys [team session-id] :as params} file repair]
-  (let [changes  (:changes repair)
+  (let [changes  (broadcast-changes (:changes repair))
         lchanges (filter library-change? changes)
         msgbus   (::mbus/msgbus cfg)]
 
@@ -1012,7 +1029,8 @@
 
 (defn- send-notifications!
   [cfg {:keys [team changes session-id] :as params} file]
-  (let [lchanges (filter library-change? changes)
+  (let [changes  (broadcast-changes changes)
+        lchanges (filter library-change? changes)
         msgbus   (::mbus/msgbus cfg)]
 
     (mbus/pub! msgbus

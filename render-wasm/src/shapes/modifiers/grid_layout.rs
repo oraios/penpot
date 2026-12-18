@@ -10,9 +10,8 @@ use crate::uuid::Uuid;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use super::common::{has_non_absolute_children, GetBounds};
+use super::common::{clamp_size, has_non_absolute_children, GetBounds, MIN_SIZE};
 
-const MIN_SIZE: f32 = 0.01;
 const MAX_SIZE: f32 = f32::INFINITY;
 
 #[derive(Debug)]
@@ -49,16 +48,41 @@ pub fn calculate_tracks(
     shapes: ShapesPoolRef,
     bounds: &HashMap<Uuid, Bounds>,
 ) -> Vec<TrackData> {
-    let layout_size = if is_column {
-        layout_bounds.width() - layout_data.padding_left - layout_data.padding_right
-    } else {
-        layout_bounds.height() - layout_data.padding_top - layout_data.padding_bottom
-    };
-
     let auto_layout = if is_column {
         shape.is_layout_horizontal_auto()
     } else {
         shape.is_layout_vertical_auto()
+    };
+
+    calculate_sized_tracks(
+        is_column,
+        auto_layout,
+        layout_data,
+        grid_data,
+        layout_bounds,
+        cells,
+        shapes,
+        bounds,
+    )
+}
+
+/// The tracks of an axis, sized by their content when `auto_layout`, otherwise laid out in
+/// the size of `layout_bounds`.
+#[allow(clippy::too_many_arguments)]
+fn calculate_sized_tracks(
+    is_column: bool,
+    auto_layout: bool,
+    layout_data: &LayoutData,
+    grid_data: &GridData,
+    layout_bounds: &Bounds,
+    cells: &Vec<GridCell>,
+    shapes: ShapesPoolRef,
+    bounds: &HashMap<Uuid, Bounds>,
+) -> Vec<TrackData> {
+    let layout_size = if is_column {
+        layout_bounds.width() - layout_data.padding_left - layout_data.padding_right
+    } else {
+        layout_bounds.height() - layout_data.padding_top - layout_data.padding_bottom
     };
 
     let grid_tracks = if is_column {
@@ -78,7 +102,13 @@ pub fn calculate_tracks(
         layout_size,
         auto_layout,
     );
-    stretch_tracks(is_column, shape, layout_data, &mut tracks, layout_size);
+    stretch_tracks(
+        is_column,
+        auto_layout,
+        layout_data,
+        &mut tracks,
+        layout_size,
+    );
     assign_anchors(is_column, layout_data, layout_bounds, &mut tracks);
     tracks
 }
@@ -341,7 +371,10 @@ fn set_fr_value(
     for t in tracks.iter() {
         if t.track_type == GridTrackType::Flex {
             tot_frs += t.value;
-            cur_fr_value = f32::max(t.size / t.value, cur_fr_value);
+            // A 0fr track takes no free space, so it sets no minimum
+            if t.value > 0.0 {
+                cur_fr_value = f32::max(t.size / t.value, cur_fr_value);
+            }
         } else {
             tot_size_nofr += t.size;
         }
@@ -352,11 +385,13 @@ fn set_fr_value(
     let mut fr_value = if auto_layout {
         // If auto_layout we assign the max fr
         cur_fr_value
-    } else {
+    } else if tot_frs > 0.0 {
         fr_space / tot_frs
+    } else {
+        0.0
     };
 
-    if !auto_layout {
+    if !auto_layout && tot_frs > 0.0 {
         loop {
             // While there is still tracks that can take more size
             let mut pending = fr_space;
@@ -396,18 +431,15 @@ fn set_fr_value(
 
 fn stretch_tracks(
     column: bool,
-    shape: &Shape,
+    auto_layout: bool,
     layout_data: &LayoutData,
     tracks: &mut [TrackData],
     layout_size: f32,
 ) {
-    if (tracks.is_empty()
-        || column
-            && (layout_data.justify_content != JustifyContent::Stretch
-                || shape.is_layout_horizontal_auto()))
-        || (!column
-            && (layout_data.align_content != AlignContent::Stretch
-                || shape.is_layout_vertical_auto()))
+    if tracks.is_empty()
+        || auto_layout
+        || (column && layout_data.justify_content != JustifyContent::Stretch)
+        || (!column && layout_data.align_content != AlignContent::Stretch)
     {
         return;
     }
@@ -741,10 +773,11 @@ pub fn reflow_grid_layout(
     bounds: &mut HashMap<Uuid, Bounds>,
 ) -> Result<VecDeque<Modifier>> {
     let mut result = VecDeque::new();
-    let layout_bounds = bounds.find(shape);
+    // Flat bounds have no axis to lay out on nor a size to scale from.
+    let mut layout_bounds = bounds.find(shape).with_min_size(MIN_SIZE);
     let children: HashSet<Uuid> = shape.children_ids_iter(true).copied().collect();
 
-    let column_tracks = calculate_tracks(
+    let mut column_tracks = calculate_tracks(
         true,
         shape,
         layout_data,
@@ -755,7 +788,7 @@ pub fn reflow_grid_layout(
         bounds,
     );
 
-    let row_tracks = calculate_tracks(
+    let mut row_tracks = calculate_tracks(
         false,
         shape,
         layout_data,
@@ -765,6 +798,102 @@ pub fn reflow_grid_layout(
         shapes,
         bounds,
     );
+
+    // Like the CLJS layout, skip auto-size when every child is absolute: the
+    // size comes from the tracks, and hidden children still count.
+    let auto_width = shape.is_layout_horizontal_auto();
+    let auto_height = shape.is_layout_vertical_auto();
+    let auto_scale = if (auto_width || auto_height) && has_non_absolute_children(shape, shapes) {
+        let width = layout_bounds.width();
+        let height = layout_bounds.height();
+
+        let content_width = column_tracks.iter().map(|t| t.size).sum::<f32>()
+            + layout_data.padding_left
+            + layout_data.padding_right
+            + column_tracks.len().saturating_sub(1) as f32 * layout_data.column_gap;
+        let content_height = row_tracks.iter().map(|t| t.size).sum::<f32>()
+            + layout_data.padding_top
+            + layout_data.padding_bottom
+            + row_tracks.len().saturating_sub(1) as f32 * layout_data.row_gap;
+
+        // A board sized by its content keeps its own minimum and maximum sizes, as the
+        // generated CSS does
+        let item = shape.layout_item;
+        let new_width = if auto_width {
+            clamp_size(
+                content_width,
+                item.and_then(|i| i.min_w),
+                item.and_then(|i| i.max_w),
+            )
+        } else {
+            width
+        };
+        let new_height = if auto_height {
+            clamp_size(
+                content_height,
+                item.and_then(|i| i.min_h),
+                item.and_then(|i| i.max_h),
+            )
+        } else {
+            height
+        };
+
+        let parent_transform = layout_bounds.transform_matrix().unwrap_or_default();
+
+        let parent_transform_inv = &parent_transform.invert().ok_or(Error::RecoverableError(
+            "Failed to invert parent transform".to_string(),
+        ))?;
+        let origin = parent_transform_inv.map_point(layout_bounds.nw);
+
+        let scale_width = if auto_width { new_width / width } else { 1.0 };
+        let scale_height = if auto_height {
+            new_height / height
+        } else {
+            1.0
+        };
+
+        let mut scale = Matrix::scale((scale_width, scale_height));
+        scale.post_translate(origin);
+        scale.post_concat(&parent_transform);
+        scale.pre_translate(-origin);
+        scale.pre_concat(parent_transform_inv);
+
+        // When those sizes change the size of the board, the tracks of the constrained axes
+        // are sized and placed again in that size, and so are the children in their cells.
+        // The tracks of the other axis keep their sizes, which gave the board its size on
+        // that axis (a percentage would otherwise be measured again in it): they are only
+        // placed again in the new bounds
+        let fixed_width = auto_width && (new_width - content_width).abs() > MIN_SIZE;
+        let fixed_height = auto_height && (new_height - content_height).abs() > MIN_SIZE;
+        let layout_bounds_after = layout_bounds.transform(&scale);
+
+        if fixed_width || fixed_height {
+            layout_bounds = layout_bounds_after;
+            for (is_column, fixed, tracks) in [
+                (true, fixed_width, &mut column_tracks),
+                (false, fixed_height, &mut row_tracks),
+            ] {
+                if fixed {
+                    *tracks = calculate_sized_tracks(
+                        is_column,
+                        false,
+                        layout_data,
+                        grid_data,
+                        &layout_bounds,
+                        &grid_data.cells,
+                        shapes,
+                        bounds,
+                    );
+                } else {
+                    assign_anchors(is_column, layout_data, &layout_bounds, tracks);
+                }
+            }
+        }
+
+        Some((scale, layout_bounds_after))
+    } else {
+        None
+    };
 
     let cells = create_cell_data(
         &layout_bounds,
@@ -890,50 +1019,79 @@ pub fn reflow_grid_layout(
         }
     }
 
-    // Like the CLJS layout, skip auto-size when every child is absolute: the
-    // size comes from the tracks, and hidden children still count.
-    if (shape.is_layout_horizontal_auto() || shape.is_layout_vertical_auto())
-        && has_non_absolute_children(shape, shapes)
-    {
-        let width = layout_bounds.width();
-        let height = layout_bounds.height();
-
-        let mut scale_width = 1.0;
-        let mut scale_height = 1.0;
-
-        if shape.is_layout_horizontal_auto() {
-            let auto_width = column_tracks.iter().map(|t| t.size).sum::<f32>()
-                + layout_data.padding_left
-                + layout_data.padding_right
-                + column_tracks.len().saturating_sub(1) as f32 * layout_data.column_gap;
-            scale_width = auto_width / width;
-        }
-
-        if shape.is_layout_vertical_auto() {
-            let auto_height = row_tracks.iter().map(|t| t.size).sum::<f32>()
-                + layout_data.padding_top
-                + layout_data.padding_bottom
-                + row_tracks.len().saturating_sub(1) as f32 * layout_data.row_gap;
-            scale_height = auto_height / height;
-        }
-
-        let parent_transform = layout_bounds.transform_matrix().unwrap_or_default();
-
-        let parent_transform_inv = &parent_transform.invert().ok_or(Error::RecoverableError(
-            "Failed to invert parent transform".to_string(),
-        ))?;
-        let origin = parent_transform_inv.map_point(layout_bounds.nw);
-
-        let mut scale = Matrix::scale((scale_width, scale_height));
-        scale.post_translate(origin);
-        scale.post_concat(&parent_transform);
-        scale.pre_translate(-origin);
-        scale.pre_concat(parent_transform_inv);
-
-        let layout_bounds_after = layout_bounds.transform(&scale);
+    if let Some((scale, layout_bounds_after)) = auto_scale {
         result.push_back(Modifier::parent(shape.id, scale));
         bounds.insert(shape.id, layout_bounds_after);
     }
 
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flex_track(value: f32, size: f32) -> TrackData {
+        TrackData {
+            track_type: GridTrackType::Flex,
+            value,
+            size,
+            max_size: MAX_SIZE,
+            anchor_start: Point::default(),
+            anchor_end: Point::default(),
+        }
+    }
+
+    fn layout_data() -> LayoutData {
+        LayoutData {
+            align_items: AlignItems::Start,
+            align_content: AlignContent::Start,
+            justify_items: JustifyItems::Start,
+            justify_content: JustifyContent::Start,
+            padding_top: 0.0,
+            padding_right: 0.0,
+            padding_bottom: 0.0,
+            padding_left: 0.0,
+            row_gap: 0.0,
+            column_gap: 0.0,
+        }
+    }
+
+    // A 0fr track in a board that hugs its content gave an infinite fr
+    // unit, then NaN track sizes and NaN positions for every child (#12463).
+    #[test]
+    fn auto_layout_with_zero_fr_track_keeps_finite_sizes() {
+        let mut tracks = vec![
+            flex_track(1.0, 24.0),
+            flex_track(0.0, 24.0),
+            flex_track(1.0, 24.0),
+        ];
+
+        set_fr_value(true, &layout_data(), &mut tracks, MIN_SIZE, true);
+
+        assert!(tracks.iter().all(|t| t.size.is_finite()));
+        assert_eq!(tracks[0].size, 24.0);
+        assert_eq!(tracks[1].size, 24.0);
+    }
+
+    // With a fixed size and every flex track at 0fr, the fr unit was a
+    // division by zero and the loop that spreads free space never ended
+    // (#13441).
+    #[test]
+    fn fixed_layout_with_only_zero_fr_tracks_keeps_content_size() {
+        let mut tracks = vec![flex_track(0.0, 24.0)];
+
+        set_fr_value(false, &layout_data(), &mut tracks, 100.0, false);
+
+        assert_eq!(tracks[0].size, 24.0);
+    }
+
+    #[test]
+    fn fixed_layout_with_only_empty_zero_fr_tracks_ends() {
+        let mut tracks = vec![flex_track(0.0, 0.0), flex_track(0.0, 0.0)];
+
+        set_fr_value(false, &layout_data(), &mut tracks, 0.0, false);
+
+        assert!(tracks.iter().all(|t| t.size == 0.0));
+    }
 }

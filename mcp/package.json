@@ -1,6 +1,6 @@
 {
   "name": "@penpot/mcp",
-  "version": "2.19.1",
+  "version": "2.20.0",
   "description": "MCP server for Penpot integration",
   "license": "MPL-2.0",
   "bin": {
@@ -11,8 +11,10 @@
     "build:multi-user": "pnpm -r run build:multi-user",
     "build:types": "bash ./scripts/build-types",
     "start": "pnpm -r --parallel run start",
+    "build:desktop": "pnpm --filter @penpot/mcp-desktop run build:desktop",
+    "desktop:open": "pnpm --filter @penpot/mcp-desktop run desktop:open",
     "start:multi-user": "pnpm -r --parallel run start:multi-user",
-    "bootstrap": "pnpm -r install && pnpm run build && pnpm run start",
+    "bootstrap": "node bin/bootstrap.js",
     "bootstrap:multi-user": "pnpm -r install && pnpm run build && pnpm run start:multi-user",
     "client-setup": "node bin/client-setup.js",
     "fmt": "prettier --write packages/",
@@ -23,7 +25,7 @@
     "type": "git",
     "url": "https://github.com/penpot/penpot.git"
   },
-  "packageManager": "pnpm@12.21.0+sha512.66fd8278ee28935ce951792d34367ff3af5c432a2756445823029533835b8da529bbe0be5130afd56ed0713fb8789e47bad82d93bd5ae2fe54b15562d6276ef0",
+  "packageManager": "pnpm@12.29.0+sha512.deae9ae2928a517c74b622f46829a861265c024d8a26f0900d551a894f026951b8c3a8bfa09cccda152d354adae29fdea33667f67ad6b19c079450a5239a2871",
   "devDependencies": {
     "concurrently": "^10.0.7",
     "prettier": "^3.10.1"

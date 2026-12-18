@@ -24,6 +24,7 @@
    [app.main.data.workspace :as-alias dw]
    [app.main.data.workspace.edition :as dwe]
    [app.main.data.workspace.path.state :as path.state]
+   [app.main.data.workspace.reflow :as wrf]
    [app.main.data.workspace.undo :as dwu]
    [app.main.errors :as errors]
    [app.main.refs :as refs]
@@ -492,15 +493,41 @@
   (not (and (:recovering pstate)
             (slow-retry-pending? pstate))))
 
+(defn- error-codes
+  "Sorted distinct codes of the validation details of `error`, or nil."
+  [{:keys [details]}]
+  (some->> (seq details) (keep :code) distinct sort vec not-empty))
+
 (defn- save-failed-event
   "Audit event for a save failure the user is told about, so failed saves
-  can be counted."
-  [{:keys [error queue] :as pstate}]
-  (ev/event {::ev/name "save-failed"
-             :cause-type (:cause-type error)
-             :code (:code error)
-             :retrying (slow-retry-pending? pstate)
-             :queued-commits (count queue)}))
+  can be counted and split by file and by validation code. `props` adds
+  the fields of each kind of failure."
+  [error file-id props]
+  (ev/event (assoc props
+                   ::ev/name "save-failed"
+                   :code (:code error)
+                   :file-id file-id
+                   :error-codes (error-codes error))))
+
+(defn- queue-failed-event
+  "`save-failed` event of a queue halted by `error` in `pstate`."
+  [{:keys [error queue index] :as pstate}]
+  (save-failed-event error
+                     (or (dm/get-in index [(:commit-id error) :file-id])
+                         (:file-id error))
+                     {:cause-type (:cause-type error)
+                      :retrying (slow-retry-pending? pstate)
+                      :queued-commits (count queue)}))
+
+(defn- rejected-event
+  "`save-failed` event of the commits of `file-id` that the server
+  `rejected`: they are undone, so they count as a failed save."
+  [state file-id {:keys [error commit-ids]}]
+  (save-failed-event error file-id
+                     {:cause-type (:type error)
+                      :retrying false
+                      :rejected-commits (count commit-ids)
+                      :queued-commits (count (dm/get-in state [:persistence :queue]))}))
 
 (defn- end-stopped-slow-cycle
   "Clears `:recovering` when the slow cycle no longer resends the failure:
@@ -540,7 +567,7 @@
          (rx/of (ptk/data-event ::error cause)
                 (ntf/hide :tag reconnecting-tag))
          (if (notify-failure? pstate)
-           (rx/of (save-failed-event pstate))
+           (rx/of (queue-failed-event pstate))
            (rx/empty))
          ;; A transport failure that outlasts the backoff can still pass, so
          ;; the queue keeps trying at a slow pace.
@@ -829,8 +856,9 @@
 (defn- rollback-rejected
   "Reverts the commits `rejected` in the save of `entry`, the later commits
   of its file and the rest of their undo groups. Pending commits are undone
-  and dropped, saved ones undone by a new commit; the groups leave the undo
-  history and the user gets a warning."
+  and dropped, saved ones undone by a new commit, which also covers the
+  later saved commits of each file; the groups leave the undo history and
+  the user gets a warning."
   [{:keys [file-id] :as entry} rejected]
   (let [plan (volatile! nil)]
     (ptk/reify ::rollback-rejected
@@ -847,7 +875,9 @@
       ptk/WatchEvent
       (watch [it state stream]
         (if-let [plan @plan]
-          (apply-rollback-plan it state stream plan)
+          (rx/concat
+           (rx/of (rejected-event state file-id rejected))
+           (apply-rollback-plan it state stream plan))
           (rx/empty)))
 
       ptk/EffectEvent
@@ -1311,15 +1341,23 @@
                         commits))))))
 
 (defn- flush-buffer
-  "Queues the buffered commits, merged into one queue entry per file."
+  "Queues the buffered commits, merged into one queue entry per file.
+
+  Skips while `:layout-worker` reflow is in flight so a component sync
+  is not saved before other-page worker layout has committed geometry."
   []
   (ptk/reify ::flush-buffer
     ptk/WatchEvent
     (watch [_ state _]
-      (if-let [buffer (seq (dm/get-in state [:persistence :buffer]))]
-        (->> (merge-commit buffer)
-             (rx/map append-commit))
-        (rx/empty)))))
+      (cond
+        (wrf/layout-worker-pending?)
+        (rx/empty)
+
+        :else
+        (if-let [buffer (seq (dm/get-in state [:persistence :buffer]))]
+          (->> (merge-commit buffer)
+               (rx/map append-commit))
+          (rx/empty))))))
 
 (defn- resume-on-online
   "Re-enters the runner for a retrying episode when the browser reports
@@ -1347,13 +1385,28 @@
         (swap! st/ongoing-tasks conj :persistence)
         (swap! st/ongoing-tasks disj :persistence)))))
 
+(defn- sync-reflow-unload-guard
+  "Holds the leave-page warning while `:layout-worker` reflow is open,
+  even if the persistence buffer was emptied."
+  []
+  (ptk/reify ::sync-reflow-unload-guard
+    ptk/EffectEvent
+    (effect [_ _ _]
+      (if (wrf/layout-worker-pending?)
+        (swap! st/ongoing-tasks conj :reflow)
+        (swap! st/ongoing-tasks disj :reflow)))))
+
 (defn- persist-buffered
-  "Forces a save when local commits wait in the buffer."
+  "Forces a save when local commits wait in the buffer.
+
+  No-ops while other-page worker layout is pending; a flush runs when
+  that layout settles."
   []
   (ptk/reify ::persist-buffered
     ptk/WatchEvent
     (watch [_ state _]
-      (if (seq (dm/get-in state [:persistence :buffer]))
+      (if (and (seq (dm/get-in state [:persistence :buffer]))
+               (not (wrf/layout-worker-pending?)))
         (rx/of ::force-persist)
         (rx/empty)))))
 
@@ -1367,6 +1420,31 @@
           (rx/filter #(= "hidden" (.-visibilityState js/document))))
      (rx/from-event js/window "blur"))
     (rx/empty)))
+
+(defn team-permissions-change?
+  "True when `event` changes what the session can do in a team: a role
+  change or a permissions change pushed by the backend."
+  [event]
+  (or (ptk/type? ::dc/change-team-role event)
+      (ptk/type? ::dc/change-team-permissions event)))
+
+(defn open-file-team-change?
+  "True when `event`, a team permissions change, is about the team of the
+  open file. A change to any other team leaves the open file's saves as
+  they are."
+  [state event]
+  (and (team-permissions-change? event)
+       (= (:team-id (deref event)) (:current-team-id state))))
+
+(defn- on-open-file-team-change
+  "Emits `event` when `change` is about the team of the open file."
+  [change event]
+  (ptk/reify ::on-open-file-team-change
+    ptk/WatchEvent
+    (watch [_ state _]
+      (if (open-file-team-change? state change)
+        (rx/of event)
+        (rx/empty)))))
 
 (defn initialize-persistence
   []
@@ -1401,9 +1479,13 @@
               (rx/take-until stoper-s))
 
          (->> stream
-              (rx/filter #(or (ptk/type? ::dc/change-team-role %)
-                              (ptk/type? ::dw/workspace-initialized %)))
-              (rx/map #(recover-persistence (ptk/type? ::dw/workspace-initialized %)))
+              (rx/filter (ptk/type? ::dw/workspace-initialized))
+              (rx/map (fn [_] (recover-persistence true)))
+              (rx/take-until stoper-s))
+
+         (->> stream
+              (rx/filter team-permissions-change?)
+              (rx/map #(on-open-file-team-change % (recover-persistence false)))
               (rx/take-until stoper-s))
 
          (->> (rx/interval saving-check-interval-ms)
@@ -1441,14 +1523,29 @@
               (rx/map (fn [_] (sync-unload-guard)))
               (rx/take-until stoper-s))
 
+         ;; Hold unload while other-page worker layout is open; flush when it
+         ;; drains so sync+other-page geometry save together.
+         (->> (wrf/layout-worker-pending-s)
+              (rx/merge-map (fn [pending?]
+                              (rx/concat
+                               (rx/of (sync-reflow-unload-guard))
+                               (if pending?
+                                 (rx/empty)
+                                 (rx/of (flush-buffer))))))
+              (rx/take-until stoper-s))
+
          ;; Locks the workspace while saves fail and the user can edit
          (->> stream
               (rx/filter #(or (ptk/type? ::update-status %)
                               (ptk/type? ::persistence-failed %)
                               (ptk/type? ::resume-persistence %)
-                              (ptk/type? ::discard-commit %)
-                              (ptk/type? ::dc/change-team-role %)))
+                              (ptk/type? ::discard-commit %)))
               (rx/map (fn [_] (plk/sync-failure-lock)))
+              (rx/take-until stoper-s))
+
+         (->> stream
+              (rx/filter team-permissions-change?)
+              (rx/map #(on-open-file-team-change % (plk/sync-failure-lock)))
               (rx/take-until stoper-s))
 
          (->> local-commits-s

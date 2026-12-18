@@ -11,13 +11,19 @@
      - validate-file-affected   – returns nil or list of errors
      - validate-file-affected!  – same but raises on non-empty errors
      - validate-file-schema-affected! – schema check of the touched pages
+     - process-change :validate-shapes – validates the shapes of a commit
+       on the frontend and raises the errors it finds; the backend ignores
+       the change
 
    The tests verify the scoping logic implemented by extract-affected-ids
    (tested indirectly) by injecting controlled broken states into specific
    pages / components and confirming that only the expected entities are
    validated."
   (:require
+   [app.common.files.changes :as ch]
    [app.common.files.validate :as cfv]
+   [app.common.test-helpers.components :as thc]
+   [app.common.test-helpers.compositions :as tho]
    [app.common.test-helpers.files :as thf]
    [app.common.test-helpers.ids-map :as thi]
    [app.common.types.file :as ctf]
@@ -32,13 +38,13 @@
 ;; Test-local helpers
 ;; ----------------------------------------------------------------
 
-(defn- inject-broken-child
-  "Add a reference to a non-existent shape ID to the root shape's
-  children list on the page identified by `page-label`.
+(defn- inject-broken-child-in
+  "Add a reference to a non-existent shape ID to the children list of the
+  shape identified by `shape-id` on the page identified by `page-label`.
 
   This causes `check-parent-children` to report a :child-not-found
-  error whenever that page is validated."
-  [file page-label]
+  error whenever that shape is validated."
+  [file page-label shape-id]
   (let [page-id    (thi/id page-label)
         missing-id (uuid/next)]
     (ctf/update-file-data
@@ -48,8 +54,17 @@
         file-data
         page-id
         (fn [page]
-          (let [root (ctst/get-shape page uuid/zero)]
-            (ctst/set-shape page (update root :shapes conj missing-id)))))))))
+          (let [shape (ctst/get-shape page shape-id)]
+            (ctst/set-shape page (update shape :shapes conj missing-id)))))))))
+
+(defn- inject-broken-child
+  "Add a reference to a non-existent shape ID to the root shape's
+  children list on the page identified by `page-label`.
+
+  This causes `check-parent-children` to report a :child-not-found
+  error whenever that page is validated."
+  [file page-label]
+  (inject-broken-child-in file page-label uuid/zero))
 
 (defn- inject-invalid-page
   "Give the page identified by `page-label` a name that is not a string,
@@ -79,6 +94,23 @@
                   :deleted          true
                   :main-instance-id (uuid/next)
                   :main-instance-page (uuid/next)})))))
+
+(defn- remove-main
+  "Remove the main root `root-label` and its child `child-label` from the
+  page objects and from the root shape's children, leaving the component
+  in place."
+  [file page-label root-label child-label]
+  (ctf/update-file-data
+   file
+   (fn [file-data]
+     (ctpl/update-page
+      file-data
+      (thi/id page-label)
+      (fn [page]
+        (-> page
+            (update :objects dissoc (thi/id root-label) (thi/id child-label))
+            (update-in [:objects uuid/zero :shapes]
+                       (fn [ids] (filterv #(not= % (thi/id root-label)) ids)))))))))
 
 ;; ----------------------------------------------------------------
 ;; 1. Feature gate
@@ -319,6 +351,67 @@
         (t/is (some #(= :component-nil-objects-not-allowed (:code %)) errors))))))
 
 ;; ----------------------------------------------------------------
+;; 6b. Live component whose main is missing
+;; ----------------------------------------------------------------
+
+(defn- main-not-found-errors
+  [errors]
+  (filterv #(= :component-main-not-found (:code %)) errors))
+
+(t/deftest validate-component-main-not-found
+  (t/testing "validate-file reports a live component whose main was removed"
+    (let [file   (-> (thf/sample-file :file1 :page-label :page1)
+                     (tho/add-simple-component :component1 :root1 :child1)
+                     (remove-main :page1 :root1 :child1))
+          errors (cfv/validate-file file {})]
+      (t/is (= [:component-main-not-found] (mapv :code errors)))
+      (t/is (= (thi/id :component1) (:id (:shape (first errors)))))))
+
+  (t/testing "validate-file-affected reports it for a mod-component change"
+    (let [file    (-> (thf/sample-file :file1 :page-label :page1)
+                      (tho/add-simple-component :component1 :root1 :child1)
+                      (remove-main :page1 :root1 :child1))
+          changes [{:type :mod-component :id (thi/id :component1)}]
+          errors  (cfv/validate-file-affected file {} changes)]
+      (t/is (= [:component-main-not-found] (mapv :code errors)))))
+
+  (t/testing "a main on another page than the component's page is reported"
+    (let [file   (-> (thf/sample-file :file1 :page-label :page1)
+                     (tho/add-simple-component :component1 :root1 :child1)
+                     (thf/add-sample-page :page2)
+                     (thc/update-component :component1 :main-instance-page (thi/id :page2)))
+          errors (cfv/validate-file file {})]
+      (t/is (= 1 (count (main-not-found-errors errors))))))
+
+  (t/testing "a component whose page does not exist is reported"
+    (let [file   (-> (thf/sample-file :file1 :page-label :page1)
+                     (tho/add-simple-component :component1 :root1 :child1)
+                     (thc/update-component :component1 :main-instance-page (uuid/next)))
+          errors (cfv/validate-file file {})]
+      (t/is (= 1 (count (main-not-found-errors errors))))))
+
+  (t/testing "a component with no main id or page is reported, not thrown"
+    (doseq [params [{:main-instance-id nil}
+                    {:main-instance-page nil}]]
+      (let [file   (-> (thf/sample-file :file1 :page-label :page1)
+                       (tho/add-simple-component :component1 :root1 :child1)
+                       (thc/update-component :component1 params))
+            errors (cfv/validate-file file {})]
+        (t/is (some #(= :component-main-not-found (:code %)) errors)
+              (pr-str params)))))
+
+  (t/testing "a healthy file reports nothing"
+    (let [file (-> (thf/sample-file :file1 :page-label :page1)
+                   (tho/add-simple-component :component1 :root1 :child1))]
+      (t/is (nil? (cfv/validate-file file {})))))
+
+  (t/testing "a deleted component is not reported"
+    (let [file (-> (thf/sample-file :file1 :page-label :page1)
+                   (tho/add-simple-component :component1 :root1 :child1)
+                   (thc/update-component :component1 :deleted true :objects {}))]
+      (t/is (empty? (main-not-found-errors (cfv/validate-file file {})))))))
+
+;; ----------------------------------------------------------------
 ;; 7. restore-component – scopes BOTH :id (component) and :page-id
 ;; ----------------------------------------------------------------
 
@@ -524,7 +617,12 @@
       (t/is (not (schema-error? file [{:type :mod-obj :page-id (thi/id :page1) :id uuid/zero :operations []}]))))
 
     (t/testing "a file level change does not check the invalid page"
-      (t/is (not (schema-error? file [{:type :del-color :id (uuid/next)}]))))))
+      (t/is (not (schema-error? file [{:type :del-color :id (uuid/next)}]))))
+
+    (t/testing "a validate-shapes change does not force the whole file check"
+      (t/is (not (schema-error? file [{:type :mod-obj :page-id (thi/id :page1) :id uuid/zero :operations []}
+                                      {:type :validate-shapes :page-id (thi/id :page1)
+                                       :shape-ids [] :context "test"}]))))))
 
 (t/deftest validate-file-schema-affected!-checks-the-rest-of-the-file
   (let [color-id (uuid/next)
@@ -538,3 +636,79 @@
                  (inject-invalid-page :page2))]
     (t/is (schema-error? file [{:type :mod-obj :page-id (thi/id :page1) :id uuid/zero :operations []}
                                {:type :some-future-change}]))))
+
+(t/deftest validate-file-affected-reports-a-missing-root
+  (let [file (-> (thf/sample-file :file1 :page-label :page1)
+                 (ctf/update-file-data
+                  (fn [data]
+                    (ctpl/update-page data (thi/id :page1) #(update % :objects dissoc uuid/zero)))))
+        changes [{:type :mod-obj :page-id (thi/id :page1) :id uuid/zero :operations []}]]
+    (t/is (= [:root-not-found] (mapv :code (cfv/validate-file-affected file {} changes))))))
+
+;; ----------------------------------------------------------------
+;; 12. process-change :validate-shapes – frontend shape validation
+;; ----------------------------------------------------------------
+
+#?(:cljs
+   (t/deftest validate-shapes-change-raises
+     ;; The frontend runs the validation when a commit is applied, so an
+     ;; edit that would leave the file invalid is rejected with the errors
+     ;; it found.
+     (let [file    (-> (thf/sample-file :file1 :page-label :page1)
+                       (inject-broken-child :page1))
+           changes [{:type :validate-shapes
+                     :page-id (thi/id :page1)
+                     :shape-ids [uuid/zero]
+                     :context "test"}]
+           error   (try
+                     (ch/process-changes (:data file) changes true {(:id file) file})
+                     nil
+                     (catch :default cause
+                       (ex-data cause)))]
+
+       (t/is (= :validation (:type error)))
+       (t/is (= :referential-integrity (:code error)))
+       (t/is (some #(= :child-not-found (:code %)) (:details error))))))
+
+#?(:cljs
+   (t/deftest validate-shapes-change-validates-every-shape-id
+     ;; The shape ids of one commit share a single page pass, so every id
+     ;; must still be checked and its errors collected.
+     (let [file    (-> (thf/sample-file :file1 :page-label :page1)
+                       (tho/add-simple-component :c01 :m01 :r01)
+                       (tho/add-simple-component :c02 :m02 :r02))
+           main1   (thi/id :m01)
+           main2   (thi/id :m02)
+           file    (-> file
+                       (inject-broken-child-in :page1 main1)
+                       (inject-broken-child-in :page1 main2))
+           changes [{:type :validate-shapes
+                     :page-id (thi/id :page1)
+                     :shape-ids [main1 main2]
+                     :context "test"}]
+           error   (try
+                     (ch/process-changes (:data file) changes true {(:id file) file})
+                     nil
+                     (catch :default cause
+                       (ex-data cause)))]
+
+       (t/is (= :validation (:type error)))
+       (t/is (= :referential-integrity (:code error)))
+       (t/is (= #{main1 main2}
+                (into #{}
+                      (comp (filter #(= :child-not-found (:code %)))
+                            (map :shape-id))
+                      (:details error)))))))
+
+#?(:clj
+   (t/deftest validate-shapes-change-is-ignored
+     ;; The backend ignores the change, so `update-file` does not pay for
+     ;; a validation that only runs on the frontend.
+     (let [file    (thf/sample-file :file1 :page-label :page1)
+           data    (:data file)
+           changes [{:type :validate-shapes
+                     :page-id (thi/id :page1)
+                     :shape-ids [uuid/zero]
+                     :context "test"}]]
+       (t/is (= data (ch/process-changes data changes true {(:id file) file}))))))
+

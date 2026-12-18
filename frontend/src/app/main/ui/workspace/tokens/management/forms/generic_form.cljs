@@ -277,7 +277,6 @@
                                                     :value (:value valid-token)
                                                     :description description}))
                               (dwtl/open-token-type (:type token))
-                              (dwtp/propagate-workspace-tokens)
                               (when is-create
                                 (scroll-token-type-section-on-create (:id new-token)))
                               (modal/hide!)))))))
@@ -295,8 +294,8 @@
 
        [:> heading* {:level 2 :typography "headline-medium" :class (stl/css :form-modal-title)}
         (if (= action "edit")
-          (tr "workspace.tokens.edit-token" token-type)
-          (tr "workspace.tokens.create-token" token-type))]
+          (tr "workspace.tokens.edit-token" token-title)
+          (tr "workspace.tokens.create-token" token-title))]
 
        [:div {:class (stl/css :input-row)}
         [:> fc/form-input* {:id "token-name"

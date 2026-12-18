@@ -2,7 +2,7 @@
 ;; License, v. 2.0. If a copy of the MPL was not distributed with this
 ;; file, You can obtain one at http://mozilla.org/MPL/2.0/.
 ;;
-;; Copyright (c) KALEIDOS INC Sucursal en España SL
+;; Copyright (c) KALEIDOS SUBSIDIARY SL
 
 (ns backend-tests.binfile-svg-test
   "SVG sanitization on the binfile import path.
@@ -146,7 +146,7 @@
 (defn- write-temp-svg
   "Write `text` to a tempfile and return `[path size]`."
   [text]
-  (let [path (fs/create-tempfile :dir "/tmp/penpot" :prefix "penpot-svg-import-test-" :suffix ".svg")
+  (let [path (fs/create-tempfile :dir (th/get-test-tmp-dir) :prefix "penpot-svg-import-test-" :suffix ".svg")
         data (utf8bytes text)]
     (spit (str path) text :encoding "UTF-8")
     [path (alength data)]))

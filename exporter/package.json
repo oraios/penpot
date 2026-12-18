@@ -4,7 +4,7 @@
   "license": "MPL-2.0",
   "author": "Kaleidos INC Sucursal en España SL",
   "private": true,
-  "packageManager": "pnpm@12.21.0+sha512.66fd8278ee28935ce951792d34367ff3af5c432a2756445823029533835b8da529bbe0be5130afd56ed0713fb8789e47bad82d93bd5ae2fe54b15562d6276ef0",
+  "packageManager": "pnpm@12.29.0+sha512.deae9ae2928a517c74b622f46829a861265c024d8a26f0900d551a894f026951b8c3a8bfa09cccda152d354adae29fdea33667f67ad6b19c079450a5239a2871",
   "repository": {
     "type": "git",
     "url": "https://github.com/penpot/penpot"
@@ -33,13 +33,13 @@
     "watch:app": "pnpm run build:wasm && pnpm run clear:shadow-cache && clojure -M:dev:shadow-cljs watch main",
     "watch": "pnpm run watch:app",
     "build:app": "clojure -M:dev:shadow-cljs release main",
-    "build:wasm": "../render-wasm/build export",
+    "build:wasm": "../render-wasm/build exporter",
     "build": "pnpm run clear:shadow-cache && pnpm run build:app",
     "fmt:clj": "cljfmt fix --parallel=true src/ test/",
     "check-fmt:clj": "cljfmt check --parallel=true src/ test/",
     "lint:clj": "clj-kondo --fail-level error --parallel --lint src/ test/",
-    "build:test": "clojure -M:dev:shadow-cljs compile test",
+    "build:test": "pnpm run build:wasm && clojure -M:dev:shadow-cljs compile test",
     "test": "pnpm run build:test && PENPOT_SECRET_KEY=${PENPOT_SECRET_KEY:-test-secret-key} node target/tests/test.js",
-    "test:quiet": "node ./scripts/test-quiet.js"
+    "test:quiet": "PENPOT_SECRET_KEY=${PENPOT_SECRET_KEY:-test-secret-key} node ./scripts/test-quiet.js"
   }
 }

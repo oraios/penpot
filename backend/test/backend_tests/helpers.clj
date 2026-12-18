@@ -21,6 +21,7 @@
    [app.common.uuid :as uuid]
    [app.config :as cf]
    [app.db :as db]
+   [app.http.middleware :as mw]
    [app.jobs :as jobs]
    [app.main :as main]
    [app.media]
@@ -37,6 +38,7 @@
    [app.rpc.commands.projects :as projects]
    [app.rpc.commands.teams :as teams]
    [app.rpc.helpers :as rph]
+   [app.storage.tmp :as tmp]
    [app.util.blob :as blob]
    [app.util.services :as sv]
    [app.worker.runner]
@@ -57,11 +59,58 @@
   (:import
    java.io.PipedInputStream
    java.io.PipedOutputStream
+   java.nio.file.attribute.PosixFilePermissions
+   java.nio.file.Files
+   java.nio.file.LinkOption
    java.util.UUID
    org.postgresql.ds.PGSimpleDataSource))
 
 (def ^:dynamic *system* nil)
 (def ^:dynamic *pool* nil)
+
+(defn validate-test-tmp-dir
+  [value]
+  (let [path  (fs/path value)
+        root  (fs/real "/tmp/penpot")
+        links (into-array LinkOption [LinkOption/NOFOLLOW_LINKS])]
+    (when-not (and (.isAbsolute path)
+                   (= path (.normalize path))
+                   (not (Files/isSymbolicLink path))
+                   (Files/isDirectory path links)
+                   (= path (fs/real path))
+                   (= (.getParent (fs/real path)) root)
+                   (= (str (.getOwner (Files/getFileAttributeView path java.nio.file.attribute.PosixFileAttributeView links)))
+                      (System/getProperty "user.name"))
+                   (= (Files/getPosixFilePermissions path links)
+                      (PosixFilePermissions/fromString "rwx------")))
+      (throw (ex-info "Invalid isolated test temporary directory" {:path (str path)})))
+    path))
+
+(defn get-isolated-test-tmp-dir
+  []
+  (System/getenv "PENPOT_TEST_TMP_DIR"))
+
+(defn get-test-tmp-dir
+  []
+  (if-let [path (get-isolated-test-tmp-dir)]
+    (validate-test-tmp-dir path)
+    (fs/path "/tmp/penpot")))
+
+(defn clean-test-tmp-dir
+  [path]
+  (let [path (validate-test-tmp-dir path)]
+    (when-not (= path (some-> (get-isolated-test-tmp-dir) fs/path))
+      (throw (ex-info "Temporary directory does not belong to this test run" {:path (str path)})))
+    (with-open [entries (Files/newDirectoryStream path)]
+      (doseq [entry entries]
+        (fs/delete entry)))))
+
+(defn with-test-tmp-dir
+  [next]
+  (let [dir (get-test-tmp-dir)]
+    (fs/create-dir dir)
+    (with-redefs [tmp/default-tmp-dir (str dir)]
+      (next))))
 
 (defmacro with-audit-config
   "Rebind the flags and the values derived from them at boot. An optional
@@ -80,13 +129,7 @@
                      ~@extra]
          ~@body))))
 
-;; Fallback values used when no PENPOT_TEST_* env vars are set (e.g. CI sets
-;; them explicitly, see .github/workflows/tests-backend.yml). Inside the
-;; devenv each wsN container receives per-instance values via
-;; manage.sh (PENPOT_TEST_DATABASE_URI=postgresql://postgres/penpot_test_wsN,
-;; PENPOT_TEST_REDIS_URI=redis://valkey/<6+N>), so parallel test runs on
-;; different workspaces never share a database. cf/read-config picks the env
-;; vars up through the "penpot-test" prefix.
+;; Test environment variables override these fallback values.
 (def default
   {:database-uri "postgresql://postgres/penpot_test"
    :redis-uri "redis://valkey/1"
@@ -111,8 +154,10 @@
   ([next]
    (init-config nil next))
   ([extra-flags next]
-   (let [flags (flags/parse flags/default (into default-flags extra-flags))]
+   (let [flags (flags/parse flags/default (into default-flags extra-flags))
+         dir   (get-test-tmp-dir)]
      (with-redefs [app.config/flags flags
+                   tmp/default-tmp-dir (str dir)
                    app.config/audit-persist? (cf/persist-audit-events? flags)
                    app.config/webhooks-enabled? (contains? flags :webhooks)
                    app.config/telemetry-enabled? (contains? flags :telemetry)
@@ -124,7 +169,7 @@
                    app.common.features/get-enabled-features
                    (fn [& _] app.common.features/supported-features)]
        (cf/validate! :exit-on-error? false)
-       (fs/create-dir "/tmp/penpot")
+       (fs/create-dir dir)
        (next)))))
 
 (defn- remove-job-runners
@@ -151,6 +196,7 @@
                     :thumbnail-uri "test"
                     :path (-> "backend_tests/test_files/template.penpot" io/resource fs/path)}]
         system (-> (merge main/system-config main/worker-config)
+                   (assoc-in [:app.setup/props :app.setup/key] "test-secret-key")
                    (assoc-in [:app.redis/client :app.redis/uri] (:redis-uri config))
                    (assoc-in [::db/pool ::db/uri] (:database-uri config))
                    (assoc-in [::db/pool ::db/username] (:database-username config))
@@ -208,10 +254,13 @@
 
 (defn clean-storage
   [next]
-  (let [path (fs/path "/tmp/penpot")]
-    (when (fs/exists? path)
-      (fs/delete (fs/path "/tmp/penpot")))
-    (fs/create-dir "/tmp/penpot")
+  (let [path (get-test-tmp-dir)]
+    (if (get-isolated-test-tmp-dir)
+      (clean-test-tmp-dir path)
+      (do
+        (when (fs/exists? path)
+          (fs/delete path))
+        (fs/create-dir path)))
     (next)))
 
 (defn serial
@@ -531,61 +580,62 @@
                     remote-addr server-name server-port
                     scheme protocol path query ssl-client-cert)))
 
-(defn- prepare-rpc-params
-  [data]
-  (let [params   (reduce-kv (fn [params k v]
-                              (if (qualified-keyword? k)
-                                (assoc params k v)
-                                params))
-                            {}
-                            (dissoc data ::type))
-        ;; Honor a caller-supplied request map from the data metadata so
-        ;; tests can inject headers, remote address and auth context (e.g.
-        ;; :app.http/auth-key-id). Non-map requests (reify IRequest stubs)
-        ;; fall back to the dummy request, which carries the body params
-        ;; the validation wrapper reads.
-        supplied (-> data meta :app.http/request)
-        request  (if (map? supplied)
-                   (assoc supplied :params (merge (:params supplied)
-                                                  (d/without-qualified data)))
-                   (assoc (make-dummy-request)
-                          :params (d/without-qualified data)))]
-
+(defn- build-rpc-params
+  "Builds the params map for a command from `data` and the final request."
+  [data request]
+  (let [params  (reduce-kv (fn [params k v]
+                             (if (qualified-keyword? k)
+                               (assoc params k v)
+                               params))
+                           {}
+                           (dissoc data ::type))
+        request (update request :params merge (d/without-qualified data))]
     (-> params
         (assoc :app.rpc/request-at (ct/now))
         ;; Mirror of the production flag in `app.rpc/make-rpc-handler`:
-        ;; upload maps are only trusted over multipart. Tests declare it
-        ;; with a content-type header on the supplied request map.
+        ;; upload maps are only trusted over multipart.
         (assoc ::rpc/is-multipart
                (str/starts-with?
                 (str (yreq/get-header request "content-type"))
                 "multipart/"))
         (with-meta {:app.http/request request}))))
 
-(defn command!
-  [{:keys [::type] :as data}]
-  (let [[mdata method-fn] (get-in *system* [:app.rpc/methods type])]
+(defn- get-supplied-request
+  [data]
+  (let [request (-> data meta :app.http/request)]
+    ;; Non-map IRequest stubs cannot carry the body params.
+    (when (map? request)
+      request)))
+
+(defn- prepare-rpc-params
+  [data]
+  (build-rpc-params data (or (get-supplied-request data) (make-dummy-request))))
+
+(defn- resolve-method
+  "Resolve a registered method fn from a method registry, raising the
+  standard `rpc-method-not-found` error when missing."
+  [registry type label]
+  (let [[mdata method-fn] (get-in *system* [registry type])]
     (when-not method-fn
       (ex/raise :type :assertion
                 :code :rpc-method-not-found
-                :hint (str/ffmt "rpc method '%' not found" (name type))))
+                :hint (str label " '" (name type) "' not found")))
+    [mdata method-fn]))
 
-    (let [params (prepare-rpc-params data)]
-      (try-on! (method-fn params)))))
+(defn command!
+  [{:keys [::type] :as data}]
+  (let [[_ method-fn] (resolve-method :app.rpc/methods type "rpc method")
+        params        (prepare-rpc-params data)]
+    (try-on! (method-fn params))))
 
 (defn command-raw!
   "Like `command!`, but returns the raw result without unwrapping it, so a test
   can read the result metadata (for example the audit props a command sets on a
   nil result). The HTTP layer unwraps it the same way in production."
   [{:keys [::type] :as data}]
-  (let [[_ method-fn] (get-in *system* [:app.rpc/methods type])]
-    (when-not method-fn
-      (ex/raise :type :assertion
-                :code :rpc-method-not-found
-                :hint (str/ffmt "rpc method '%' not found" (name type))))
-
-    (let [params (prepare-rpc-params data)]
-      (method-fn params))))
+  (let [[_ method-fn] (resolve-method :app.rpc/methods type "rpc method")
+        params        (prepare-rpc-params data)]
+    (method-fn params)))
 
 (defn management-command!
   "Invokes a management RPC method.
@@ -596,11 +646,7 @@
   tests exercise the allowed path without repeating the key; a test that
   checks a rejection declares the key explicitly, including `nil`."
   [{:keys [::type] :as data}]
-  (let [[mdata method-fn] (get-in *system* [:app.rpc/management-methods type])]
-    (when-not method-fn
-      (ex/raise :type :assertion
-                :code :rpc-method-not-found
-                :hint (str/ffmt "management rpc method '%' not found" (name type))))
+  (let [[mdata method-fn] (resolve-method :app.rpc/management-methods type "management rpc method")]
     (let [request (-> data meta :app.http/request)
           key-id  (cond
                     (contains? data ::rpc/auth-key-id)
@@ -621,6 +667,25 @@
                     (assoc data ::rpc/auth-key-id key-id))
           params  (prepare-rpc-params data)]
       (try-on! (method-fn params)))))
+
+(defn command-through-middleware
+  "Runs an RPC method wrapped in the HTTP trusted-origin middleware, so
+  the request origin can override the config :public-uri.
+
+  Accepts the same data map as `command!`. Its request metadata and the
+  optional `:headers` and `:request-attrs` are merged into the dummy
+  request before middleware runs. Explicit options take precedence."
+  ([data]
+   (command-through-middleware data {}))
+  ([{:keys [::type] :as data} {:keys [headers request-attrs]}]
+   (let [[_ method-fn] (resolve-method :app.rpc/methods type "rpc method")
+         supplied      (get-supplied-request data)
+         request       (-> (make-dummy-request)
+                           (merge supplied request-attrs)
+                           (assoc :headers (merge {} (:headers supplied) headers (:headers request-attrs))))
+         handler       (fn [request]
+                         (try-on! (method-fn (build-rpc-params data request))))]
+     ((mw/wrap-trusted-origin handler) request))))
 
 (def multipart-headers
   {"content-type" "multipart/form-data; boundary=test"})
@@ -808,7 +873,7 @@
 (defn tempfile
   [source]
   (let [rsc (io/resource source)
-        tmp (fs/create-tempfile :dir "/tmp/penpot" :prefix "test-")]
+        tmp (fs/create-tempfile :dir (get-test-tmp-dir) :prefix "test-")]
     (io/copy (io/file rsc)
              (io/file tmp))
     tmp))
@@ -819,7 +884,7 @@
    places the upload validation accepts (/tmp/undertow is the other one),
    and it is deleted when the body ends, also when it throws."
   [[sym content] & body]
-  `(let [path# (fs/create-tempfile :dir "/tmp/penpot" :prefix "penpot-test-")]
+  `(let [path# (fs/create-tempfile :dir (get-test-tmp-dir) :prefix "penpot-test-")]
      (try
        (spit (str path#) ~content :encoding "UTF-8")
        (let [~sym path#]

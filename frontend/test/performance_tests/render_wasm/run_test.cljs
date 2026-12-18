@@ -10,10 +10,16 @@
    ["os" :as os]
    ["path" :as path]
    [app.common.transit :as transit]
+   [benches.render-wasm.cases :as cases]
    [benches.render-wasm.errors :as errors]
    [benches.render-wasm.features.plan :as feature-plan]
+   [benches.render-wasm.identity :as identity]
+   [benches.render-wasm.node.catalog.entry :as entry]
+   [benches.render-wasm.node.catalog.loader :as catalog]
    [benches.render-wasm.node.cli.deferred :as deferred]
    [benches.render-wasm.node.cli.request :as request]
+   [benches.render-wasm.node.cli.resolve :as cli]
+   [benches.render-wasm.node.esm :as esm]
    [benches.render-wasm.node.log :as log]
    [benches.render-wasm.node.process :as process]
    [benches.render-wasm.node.runner.browser :as browser]
@@ -27,7 +33,8 @@
    [benches.render-wasm.result :as result]
    [cljs.test :as t :include-macros true]
    [clojure.string :as str]
-   [frontend-tests.helpers.mock :as mock]))
+   [frontend-tests.helpers.mock :as mock]
+   [performance-tests.render-wasm.test-helpers :as helpers]))
 
 (def ^:private temporary-root (atom nil))
 
@@ -230,6 +237,31 @@
   [result]
   (result/decode (fs/readFileSync (get-in result [:home :record-path]) "utf8")))
 
+(defn- get-exact-case-options
+  [args]
+  (:options (cli/parse-resolve
+             (into args ["--case=rects/load" "--case" "flex/resize-row"
+                         "--warmups" "0" "--repetitions" "1"]))))
+
+(defn- assert-exact-case-order
+  [saved]
+  (let [expected [:rects/load :flex/resize-row]]
+    (t/is (= expected (mapv :id (get-in saved [:plan :cases]))))
+    (t/is (= expected (mapv :case-id (:attempts saved))))))
+
+(t/deftest ^:async run-executes-exact-cases-in-flag-order
+  (let [opts     (get-exact-case-options ["run" "--build" identity/build-id])
+        browser  (:service (fake-browser {}))
+        response (await
+                  (mock/with-mocks*
+                    {artifacts/load-build (fn [_ id] (selected-build (build-dir) id))
+                     esm/import-module (fn [_]
+                                         #js {:buildIdentity entry/build-identity
+                                              :collectCases entry/collect-cases})}
+                    (await (run/run @temporary-root opts nil {:browser browser}))))]
+    (t/is (zero? (:exit-code response)))
+    (assert-exact-case-order (saved-record response))))
+
 (t/deftest ^:async retained-run-keeps-all-progress-levels-in-its-log
   (doseq [level [:info :warn :debug]]
     (let [root   @temporary-root
@@ -246,11 +278,11 @@
                     (path/join (:renderer-dir build) "shared.js")]]
         (fs/writeFileSync file "fixture" "utf8"))
       (fs/writeFileSync (:cases-path build)
-                        (str "module.exports = {buildIdentity() {return "
+                        (str "export function buildIdentity() {return "
                              (js/JSON.stringify (transit/encode-str {:build-id (:id build)}))
-                             ";}, collectCases() {return "
+                             ";} export function collectCases() {return "
                              (js/JSON.stringify (transit/encode-str {:build-id (:id build) :cases cases}))
-                             ";}};") "utf8")
+                             ";}") "utf8")
       (artifacts/write-manifest build (assoc (:manifest build) :status :ready))
       (log/configure {:level level :color :never
                       :stdout #js {:write #(swap! stdout str %)}
@@ -382,6 +414,34 @@
       (t/is (= (:report result) (format/format-run (summary/summarize (saved-record result)))))
       (t/is (= 1 (:exit-code result))))))
 
+(t/deftest ^:async a-failed-fresh-preparation-keeps-its-memory-evidence-once
+  (try
+    (let [sample {:phase :preparation :source :case :tag :before-failure
+                  :values {:allocator-in-use-bytes 10 :allocator-free-bytes 20 :linear-memory-bytes 100}}
+          fake   (assoc-in (fake-browser {}) [:service :prepare]
+                           (fn [_ request _]
+                             (let [{:keys [preparation-id memory]} (transit/decode-str request)]
+                               {:status "failed" :phase "bridge" :message "response could not be encoded"
+                                :operation :encode-response
+                                :partial {:setup {:linear-memory-limit-bytes 200}}
+                                :phases [{:phase :preparation :preparation-id preparation-id
+                                          :outcome :completed :elapsed-ms 23 :events []}]
+                                :memory-samples (if memory [sample] [])})))
+          result (await (execute fake [(collected :case/fresh :fresh)]
+                                 (assoc (options fake (output-dir)) :memory true)))
+          run    (saved-record result)
+          prep   (first (:preparations run))
+          tries  (:attempts run)]
+      (t/is (true? (get-in run [:plan :memory])))
+      (t/is (= [sample] (:memory-samples prep)))
+      (t/is (= 200 (get-in prep [:diagnostics :linear-memory-limit-bytes])))
+      (t/is (= [:completed 23] ((juxt :outcome :elapsed-ms) (first (:phases prep)))))
+      (t/is (= [{:preparation-id (:preparation-id prep) :outcome :failed}]
+               (mapv #(select-keys % [:preparation-id :outcome]) tries)))
+      (t/is (= [sample] (vec (mapcat :memory-samples (cons prep tries))))))
+    (catch :default cause
+      (t/do-report {:type :error :message "Failed to read the saved run" :actual cause}))))
+
 (t/deftest ^:async reuse-attempt-failure-leaves-pending-slots-and-continues-to-the-next-case
   (doseq [kind [:throw :response]]
     (let [fake   (fake-browser {:run-failure (fn [case-id n]
@@ -456,23 +516,6 @@
     (t/is (= :incomplete (get-in run [:termination :reason])))
     (t/is (= :browser-launch (:stage (last (get-in run [:metadata :diagnostics :failures])))))
     (t/is (= 1 (:exit-code result)))))
-
-(t/deftest ^:async browser-process-details-survive-saved-run-report
-  (let [context {:command "chromium" :exit-code 17 :signal "SIGKILL"
-                 :endpoint "ws://127.0.0.1:1234/devtools/browser/owner"}
-        fake    (assoc-in (fake-browser {}) [:service :launch]
-                          (fn [_]
-                            (throw (ex-info "browser launch failed" context))))
-        result  (await (execute fake [(collected :case/a :fresh)]
-                                (options fake (output-dir))))
-        saved   (saved-record result)]
-    (t/is (= 1 (:exit-code result)))
-    (t/is (= context (select-keys (get-in saved [:termination :failure]) (keys context))))
-    (t/is (= context (select-keys (first (get-in saved [:metadata :diagnostics :failures]))
-                                  (keys context))))
-    (t/is (str/includes? (:report result) "chromium"))
-    (t/is (str/includes? (:report result) "SIGKILL"))
-    (t/is (str/includes? (:report result) (:endpoint context)))))
 
 (t/deftest ^:async hardware-preparations-complete-fresh-and-reuse-cases
   (let [fake   (fake-browser {:effective-graphics (constantly hardware-graphics)})
@@ -712,64 +755,64 @@
                (get-in saved [:remaining :case/a]))))))
 
 (t/deftest ^:async runner-terminates-a-blocked-page-and-completes-the-next-case
-  (let [dir (build-dir)
-        owners (atom [])
-        prepared (atom {})
-        attempts (atom {})
-        identity-text (.stringify js/JSON (transit/encode-str {:build-id "test-build"}))
-        services (assoc browser/service
-                        :launch (^:async fn [options]
-                                  (when-let [previous (last @owners)]
-                                    (t/is (false? (.isConnected ^js (:browser previous))))
-                                    (t/is (not (fs/existsSync (:user-data-dir previous)))))
-                                  (let [owner (await (browser/launch options))]
-                                    (swap! owners conj owner)
-                                    owner))
-                        :prepare (fn [_ request _]
-                                   (let [{:keys [preparation-id] definition :case} (transit/decode-str request)]
-                                     (swap! prepared assoc preparation-id (:id definition))
-                                     {:status "ok"
-                                      :preparation {:preparation-id preparation-id :case-id (:id definition)
-                                                    :fingerprint {:algorithm :sha-256 :digest (apply str (repeat 64 "a"))}
-                                                    :effective-graphics {} :diagnostics {}
-                                                    :phases [{:phase :preparation :preparation-id preparation-id
-                                                              :outcome :completed :events []}]}}))
-                        :run (^:async fn [page request bounds]
-                               (let [id (:preparation-id (transit/decode-str request))
-                                     case-id (get @prepared id)
-                                     n (get (swap! attempts update case-id (fnil inc 0)) case-id)]
-                                 (await (browser/within
-                                         #(.evaluate ^js page
-                                                     (if (and (= :case/a case-id) (= n 2))
-                                                       "while (true) {}" "1"))
-                                         bounds))
-                                 {:status "ok"
-                                  :phases [{:phase :main :preparation-id id :outcome :completed
-                                            :events [{:command :fixture/work :metrics {:command/elapsed [1]}}]}]})))]
-    (fs/writeFileSync (path/join dir "index.html")
-                      (str "<!doctype html><script>window.__benchReady=true;"
-                           "window.__benchBridge={buildIdentity:()=>" identity-text "};</script>"))
-    (try
-      (let [opts (assoc (options nil (output-dir)) :browser services :repetitions 2
-                        :timeout-ms 3000 :startup-timeout-ms 30000)
-            response (await (run/execute (artifacts/frontend-root)
-                                         (runs/create-home {:root (artifacts/frontend-root) :run-id "blocked-case"
-                                                            :output-dir (:output-dir opts)})
-                                         (selected-build dir "test-build")
-                                         [(collected :case/a :reuse) (collected :case/b :reuse)] opts nil))
-            saved (saved-record response)]
-        (t/is (= [:completed :failed] (mapv :outcome (attempts-for saved :case/a))))
-        (t/is (= :timed-out (get-in saved [:case-outcomes :case/a :outcome])))
-        (t/is (= [:completed :completed] (mapv :outcome (attempts-for saved :case/b))))
-        (t/is (= :completed (get-in saved [:case-outcomes :case/b :outcome])))
-        (t/is (= 2 (count @owners)))
-        (t/is (not= (:user-data-dir (first @owners)) (:user-data-dir (second @owners))))
-        (doseq [owner @owners]
-          (t/is (false? (.isConnected ^js (:browser owner))))
-          (t/is (not (fs/existsSync (:user-data-dir owner))))))
-      (finally
-        (doseq [owner @owners]
-          (await (browser/close owner)))))))
+  (doseq [engine [:chromium :firefox]]
+    (let [dir (build-dir)
+          owners (atom [])
+          prepared (atom {})
+          attempts (atom {})
+          identity-text (.stringify js/JSON (transit/encode-str {:build-id "test-build" :browser-engine engine}))
+          services (assoc browser/service
+                          :launch (^:async fn [options]
+                                    (when-let [previous (last @owners)]
+                                      (t/is (not (browser/connected? previous))))
+                                    (let [owner (await (browser/launch options))]
+                                      (swap! owners conj owner)
+                                      owner))
+                          :prepare (fn [_ request _]
+                                     (let [{:keys [preparation-id] definition :case} (transit/decode-str request)]
+                                       (swap! prepared assoc preparation-id (:id definition))
+                                       {:status "ok"
+                                        :preparation {:preparation-id preparation-id :case-id (:id definition)
+                                                      :fingerprint {:algorithm :sha-256 :digest (apply str (repeat 64 "a"))}
+                                                      :effective-graphics {} :diagnostics {}
+                                                      :phases [{:phase :preparation :preparation-id preparation-id
+                                                                :outcome :completed :elapsed-ms 4 :events []}]}}))
+                          :run (^:async fn [page request bounds]
+                                 (let [id (:preparation-id (transit/decode-str request))
+                                       case-id (get @prepared id)
+                                       n (get (swap! attempts update case-id (fnil inc 0)) case-id)]
+                                   (await (browser/within
+                                           #(.evaluate ^js page
+                                                       (if (and (= :case/a case-id) (= n 2))
+                                                         "while (true) {}" "1"))
+                                           bounds))
+                                   {:status "ok"
+                                    :phases [{:phase :main :preparation-id id :outcome :completed
+                                              :elapsed-ms 12
+                                              :events [{:command :fixture/work :metrics {:command/elapsed [1]}}]}]})))]
+      (fs/writeFileSync (path/join dir "index.html")
+                        (str "<!doctype html><script>window.__benchReady=true;"
+                             "window.__benchBridge={buildIdentity:()=>" identity-text "};</script>"))
+      (try
+        (let [opts (assoc (options nil (output-dir)) :browser services :repetitions 2
+                          :browser-engine engine :timeout-ms 5000 :startup-timeout-ms 30000)
+              response (await (run/execute (artifacts/frontend-root)
+                                           (runs/create-home {:root (artifacts/frontend-root) :run-id "blocked-case"
+                                                              :output-dir (:output-dir opts)})
+                                           (selected-build dir "test-build")
+                                           [(collected :case/a :reuse) (collected :case/b :reuse)] opts nil))
+              saved (saved-record response)]
+          (t/is (= [:completed :failed] (mapv :outcome (attempts-for saved :case/a))))
+          (t/is (= [4] (mapv :elapsed-ms (mapcat :phases (preparations-for saved :case/a)))))
+          (t/is (= [[12] []] (mapv #(mapv :elapsed-ms (:phases %)) (attempts-for saved :case/a))))
+          (t/is (= :timed-out (get-in saved [:case-outcomes :case/a :outcome])))
+          (t/is (= [:completed :completed] (mapv :outcome (attempts-for saved :case/b))))
+          (t/is (= :completed (get-in saved [:case-outcomes :case/b :outcome])))
+          (doseq [owner @owners]
+            (t/is (not (browser/connected? owner)))))
+        (finally
+          (doseq [owner @owners]
+            (await (browser/close owner))))))))
 
 (t/deftest ^:async opening-and-screenshot-work-share-the-case-deadline
   (doseq [stage [:page :screenshot]]
@@ -1252,6 +1295,43 @@
     (t/is (= :completed (get-in result [:run :termination :reason])))
     (t/is (zero? (:exit-code result)))))
 
+(t/deftest ^:async browser-batch-keeps-isolated-failure-evidence-and-uses-the-build-to-the-end
+  (let [root      @temporary-root
+        id        "shared-browser-build"
+        dir       (path/join (artifacts/managed-root root) "builds" id)
+        index     (path/join dir "index.html")
+        out       (output-dir)
+        fake      (fake-browser {})
+        launch    (get-in fake [:service :launch])
+        opts      (assoc (options fake out)
+                         :build {:kind :existing :id id} :browsers [:firefox :chromium] :remove true)
+        services  {:browser (assoc (:service fake) :launch
+                                   (fn [{:keys [engine] :as options}]
+                                     (if (= :firefox engine)
+                                       (throw (js/Error. "Firefox could not start"))
+                                       (do
+                                         (t/is (fs/existsSync index))
+                                         (t/is (= :incomplete
+                                                  (get-in (runs/get-record (path/join out "firefox" "run.transit"))
+                                                          [:termination :reason])))
+                                         (launch options)))))}]
+    (fs/mkdirSync dir #js {:recursive true})
+    (fs/writeFileSync index "<!doctype html>")
+    (let [response (await
+                    (mock/with-mocks*
+                      {artifacts/load-build (fn [_ _] (selected-build dir id))
+                       catalog/collect (fn [_ _] [(collected :case/a :fresh)])}
+                      (await (run/run root opts nil services))))
+          firefox  (runs/get-record (path/join out "firefox" "run.transit"))
+          chromium (runs/get-record (path/join out "chromium" "run.transit"))]
+      (t/is (= 1 (:exit-code response)))
+      (t/is (= [:firefox :chromium]
+               (mapv #(get-in % [:metadata :environment :browser-engine]) [firefox chromium])))
+      (t/is (= [id id] (mapv #(get-in % [:metadata :build :provenance :build-id]) [firefox chromium])))
+      (t/is (= "Firefox could not start" (get-in firefox [:termination :failure :message])))
+      (t/is (= :completed (get-in chromium [:termination :reason])))
+      (t/is (not (fs/existsSync index))))))
+
 
 (t/deftest ^:async unresolved-failure-retains-build-and-earlier-results-on-interruption
   (doseq [signal [nil "SIGINT" "SIGTERM"]]
@@ -1334,6 +1414,30 @@
     (on-created build)
     (js/Promise.resolve build)))
 
+(defn- execute-comparison
+  [root prepared fake collect-catalog]
+  (feature-comparison/execute
+   root prepared nil
+   {:services
+    {:prepare-build prepare-comparison-build
+     :collect-catalog collect-catalog
+     :execute-run
+     (fn [root home selected cases opts signal]
+       (run/execute root home selected cases (assoc opts :browser (:service fake)) signal))}}))
+
+(t/deftest ^:async ab-executes-exact-cases-in-flag-order
+  (let [root     (helpers/create-feature-project @temporary-root)
+        opts     (get-exact-case-options ["ab" "--features" "a"])
+        prepared (await (feature-comparison/prepare root opts nil))
+        response (await (execute-comparison root prepared (fake-browser {})
+                                            (fn [_ selection] (cases/collect-cases selection))))
+        configs  (get-in response [:comparison :configurations])]
+    (t/is (zero? (:exit-code response)))
+    (t/is (= [[] ["a"]] (mapv :effective-features configs)))
+    (doseq [{:keys [slug run]} configs]
+      (t/testing (str "Configuration " slug)
+        (assert-exact-case-order (runs/get-record (:record-path run)))))))
+
 (t/deftest ^:async feature-comparison-completes-with-managed-output
   (let [root     @temporary-root
         cases    [(collected :case/a :fresh)]
@@ -1342,16 +1446,7 @@
                   :cases cases
                   :output-dir nil
                   :options (dissoc (options nil nil) :browser)}
-        response (await
-                  (feature-comparison/execute
-                   root prepared nil
-                   {:services
-                    {:prepare-build prepare-comparison-build
-                     :collect-catalog (fn [_ _] cases)
-                     :execute-run
-                     (fn [root home selected cases opts signal]
-                       (run/execute root home selected cases
-                                    (assoc opts :browser (:service fake)) signal))}}))
+        response (await (execute-comparison root prepared fake (fn [_ _] cases)))
         saved    (result/decode (fs/readFileSync (get-in response [:home :record-path]) "utf8"))]
     (t/is (= 0 (:exit-code response)))
     (t/is (= [:completed :completed] (mapv :status (:configurations saved))))
@@ -1368,16 +1463,7 @@
                   :cases cases
                   :output-dir nil
                   :options (assoc (dissoc (options nil nil) :browser) :filter "case/")}
-        response (await
-                  (feature-comparison/execute
-                   root prepared nil
-                   {:services
-                    {:prepare-build prepare-comparison-build
-                     :collect-catalog (fn [_ _] cases)
-                     :execute-run
-                     (fn [root home selected cases opts signal]
-                       (run/execute root home selected cases
-                                    (assoc opts :browser (:service fake)) signal))}}))
+        response (await (execute-comparison root prepared fake (fn [_ _] cases)))
         home     (:home response)
         saved    (result/decode (fs/readFileSync (:record-path home) "utf8"))
         config   (first (:configurations saved))

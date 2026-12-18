@@ -1,6 +1,8 @@
 name: "CI: MCP"
 
 on:
+  workflow_dispatch:
+
   pull_request:
     branches:
       - develop
@@ -8,7 +10,6 @@ on:
       - main
 
     types:
-      - opened
       - synchronize
       - ready_for_review
 
@@ -29,7 +30,13 @@ permissions:
 
 jobs:
   test-mcp:
-    if: ${{ !github.event.pull_request.draft }}
+    if: >-
+      ${{
+        !github.event.pull_request.draft &&
+        (github.event_name == 'push' ||
+         github.event_name == 'workflow_dispatch' ||
+         contains(github.event.pull_request.labels.*.name, 'ci:run'))
+      }}
     name: "Test MCP"
     runs-on: penpot-extended-runner
     container: penpotapp/devenv:latest

@@ -21,6 +21,7 @@
    [app.common.geom.shapes :as gsh]
    [app.common.geom.shapes.text :as gsht]
    [app.common.logging :as l]
+   [app.common.logic.collapsed-layout :as clc]
    [app.common.math :as mth]
    [app.common.path-names :as cpn]
    [app.common.schema :as sm]
@@ -2377,7 +2378,7 @@
         (update :pages-index d/update-vals update-container)
         (d/update-when :components d/update-vals update-container))))
 
-(defmethod migrate-data "0037-fix-shape-svg-attrs-and-defs"
+(defmethod migrate-data "0037-fix-shape-svg-attrs-and-defs-v2"
   ;; Stored svg attribute keys are kebab-case (issue #11947): the v3 reader
   ;; already outputs kebab and birth normalizes any outside spelling, so
   ;; export/import converges to the same state. Old birth and the cleaner
@@ -2399,28 +2400,16 @@
   ;; becomes a matrix, because the svg defs renderer multiplies it as one.
   ;; Non-lowercase XML ids stay lossy: the reader lowercases them before
   ;; anything runs.
+  ;; v2 replaces "0037-fix-shape-svg-attrs-and-defs" (withdrawn): that
+  ;; version kept svg nodes the closed schema rejects, such as an uploaded
+  ;; svg root stored as a def with its upload keys, and those files failed
+  ;; to open in 2.20.0. `normalize-shape` now repairs or drops them; files
+  ;; that recorded the old id run this one again, which is safe since
+  ;; normalized shapes pass through unchanged.
   [data _]
   (some-> cfeat/*new* (swap! conj "fdata/shape-data-type"))
-  (letfn [(migrate-defs [defs]
-            (if (map? defs)
-              (d/mapm (fn [_ node] (csvg/normalize-def-node node)) defs)
-              defs))
-
-          (migrate-shape [shape]
-            (-> shape
-                (d/update-when :svg-attrs
-                               (fn [attrs]
-                                 (if (map? attrs)
-                                   (csvg/attrs->kebab-props attrs)
-                                   attrs)))
-                (d/update-when :svg-defs migrate-defs)
-                (d/update-when :svg-viewbox grc/make-rect)
-                (d/update-when :svg-transform gmt/coerce)
-                (cond-> (= :svg-raw (:type shape))
-                  (d/update-when :content csvg/kebabize-content-node))))
-
-          (migrate-container [container]
-            (d/update-when container :objects d/update-vals migrate-shape))]
+  (letfn [(migrate-container [container]
+            (d/update-when container :objects d/update-vals csvg/normalize-shape))]
 
     (-> data
         (update :pages-index d/update-vals migrate-container)
@@ -2518,6 +2507,93 @@
             (concat (map :objects (vals (:pages-index data)))
                     (map :objects (vals (:components data)))))))
 
+;; Layout children saved at the 0.01 px minimum (issue 13353) get back an
+;; exact size: the sizing of their main, the stored layout of a text, or a
+;; hug board whose content got one of those. The layout then sizes them.
+;; Every other shape stays as it is.
+(defmethod migrate-data "0040-repair-collapsed-layout-children"
+  [data _]
+  (let [file {:id (:id data) :data data}
+        libs (some-> (:libs data) deref)]
+    (update data :pages-index
+            d/update-vals
+            (fn [page]
+              (let [{:keys [objects ids]} (clc/repair-page file page libs)]
+                (cond-> page
+                  (seq ids) (assoc :objects objects)))))))
+
+;; A transform that blew up could save a shape far outside the range the
+;; file schema accepts (e.g. :x 1.0E13), and then the whole file fails to
+;; load. Rebuild the box of such a shape: keep every valid value, move an
+;; invalid x or y to its board origin (0 when the board is missing or
+;; invalid too) and give an invalid width or height 100. Reset the
+;; rotation and transform and drop the text layout, which the workspace
+;; recalculates. Paths and bools take their box from their content, so
+;; this reset cannot repair them: a path or bool with out-of-range
+;; geometry still blocks the file.
+(def ^:private default-repaired-size 100)
+
+(defn- out-of-range?
+  [v]
+  (and (number? v) (not (sm/valid-safe-number? v))))
+
+(defn- out-of-range-geometry?
+  [{:keys [selrect points] :as shape}]
+  (or (out-of-range? (:x shape))
+      (out-of-range? (:y shape))
+      (out-of-range? (:width shape))
+      (out-of-range? (:height shape))
+      (out-of-range? (:rotation shape))
+      (some out-of-range? (vals selrect))
+      (some (fn [{:keys [x y]}] (or (out-of-range? x) (out-of-range? y))) points)
+      (some #(some out-of-range? ((juxt :a :b :c :d :e :f) %))
+            [(:transform shape) (:transform-inverse shape)])
+      (some #(some out-of-range? ((juxt :x :y :width :height) %))
+            (:position-data shape))))
+
+(defn- reset-geometry
+  [objects {:keys [x y width height] :as shape}]
+  (let [frame   (get objects (:frame-id shape))
+        valid   (fn [v default] (if (sm/valid-safe-number? v) v default))
+        x       (valid x (valid (:x frame) 0))
+        y       (valid y (valid (:y frame) 0))
+        width   (valid width default-repaired-size)
+        height  (valid height default-repaired-size)
+        selrect (grc/make-rect x y width height)]
+    (-> shape
+        (assoc :x x :y y :width width :height height)
+        (assoc :selrect selrect)
+        (assoc :points (grc/rect->points selrect))
+        (assoc :rotation 0)
+        (assoc :transform (gmt/matrix))
+        (assoc :transform-inverse (gmt/matrix))
+        (assoc :flip-x nil)
+        (assoc :flip-y nil)
+        (dissoc :position-data))))
+
+(defmethod migrate-data "0041-reset-out-of-range-geometry"
+  [data _]
+  (letfn [(fix-objects [container-id objects]
+            (reduce-kv (fn [result id shape]
+                         (if (and (not (cfh/path-shape? shape))
+                                  (not (cfh/bool-shape? shape))
+                                  (out-of-range-geometry? shape))
+                           (do
+                             (l/trc :hint "reset out-of-range geometry"
+                                    :container (str container-id)
+                                    :shape-id (str id))
+                             (assoc result id (reset-geometry objects shape)))
+                           result))
+                       objects
+                       objects))
+
+          (update-container [container]
+            (d/update-when container :objects #(fix-objects (:id container) %)))]
+
+    (-> data
+        (update :pages-index d/update-vals update-container)
+        (d/update-when :components d/update-vals update-container))))
+
 (def available-migrations
   (into (d/ordered-set)
         ["legacy-2"
@@ -2610,6 +2686,8 @@
          "0034-fix-path-content-offset"
          "0035-fix-dangling-children"
          "0036-clear-nil-keys-in-objects"
-         "0037-fix-shape-svg-attrs-and-defs"
+         "0037-fix-shape-svg-attrs-and-defs-v2"
          "0038-sanitize-variant-property-text"
-         "0039-align-variant-component-names"]))
+         "0039-align-variant-component-names"
+         "0040-repair-collapsed-layout-children"
+         "0041-reset-out-of-range-geometry"]))

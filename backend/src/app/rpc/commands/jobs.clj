@@ -7,13 +7,12 @@
 (ns app.rpc.commands.jobs
   "Creation of durable, user-facing jobs.
 
-  One command per job type: the body carries the business params its
-  job-def declares and nothing else, and the job-def schema is the single
-  place that says what those params are. Creating a job never runs it: it
-  freezes what the job will do, and the work belongs to the runner."
+  One command per job type. The creation schema defines what the caller may
+  send; the job-def schema defines the params stored for the runner. A command
+  may add server-owned params after validating the request. Creating a job
+  never runs it: it freezes what the job will do, and the work belongs to the
+  runner."
   (:require
-   [app.binfile.common :as bfc]
-   [app.binfile.v3 :as bf.v3]
    [app.common.data :as d]
    [app.common.exceptions :as ex]
    [app.common.schema :as sm]
@@ -21,7 +20,6 @@
    [app.config :as cf]
    [app.db :as db]
    [app.jobs :as jobs]
-   [app.jobs.storage :as js]
    [app.loggers.audit :as-alias audit]
    [app.loggers.webhooks :as-alias webhooks]
    [app.rpc :as-alias rpc]
@@ -31,18 +29,16 @@
    [app.rpc.commands.projects :as projects]
    [app.rpc.doc :as-alias doc]
    [app.rpc.quotes :as quotes]
-   [app.storage :as sto]
    [app.tasks.export-binfile :as export-binfile]
    [app.tasks.import-binfile :as import-binfile]
-   [app.util.services :as sv]
-   [datoteka.fs :as fs]))
+   [app.util.services :as sv]))
 
 (def ^:private schema:create-export-binfile-job
   "The `.penpot` package of the files frozen in the params, produced by
-  the backend runner; the business params are what the `:export-binfile`
-  job-def declares."
+  the backend runner; the caller's params are the public subset of the
+  `:export-binfile` job-def params."
   [:map {:title "create-export-binfile-job" :closed true}
-   [:params export-binfile/schema:params]])
+   [:params export-binfile/schema:create-params]])
 
 (def ^:private schema:create-import-binfile-job
   "The `.penpot` package the caller uploaded, imported into a project by
@@ -50,8 +46,7 @@
   job-def declares for creation."
   [:map {:title "create-import-binfile-job" :closed true}
    [:params import-binfile/schema:create-params]
-   ;; the package arrives as a chunked upload and never as a path the
-   ;; caller names: see `assemble-upload`
+   ;; the package arrives as a chunked upload and never as a caller path
    [:upload-id ::sm/uuid]])
 
 (def ^:private schema:job-summary
@@ -147,11 +142,18 @@
    ::sm/params schema:create-export-binfile-job
    ::sm/result schema:job-summary}
   [cfg {:keys [::rpc/profile-id] :as envelope}]
-  (let [job-def  (resolve-job-def cfg :export :export-binfile)
-        ;; the RPC layer decoded the params against the job-def schema
-        ;; before the command ran
-        params   (jobs/validate-params job-def (:params envelope))
-        file-ids (:file-ids params)]
+  (let [job-def   (resolve-job-def cfg :export :export-binfile)
+        ;; The job runs after the request, so the base its download link
+        ;; must use travels in the frozen params instead of a thread binding.
+        base      (when (-> (meta envelope)
+                            (get :app.http/request)
+                            (:app.http/trusted-origin))
+                    (str (cf/get :public-uri)))
+        ;; The RPC decoded the public creation params. Validate them against
+        ;; the stored job schema before adding the backend-owned base URI.
+        params    (cond-> (jobs/validate-params job-def (:params envelope))
+                    (some? base) (assoc :public-uri base))
+        file-ids  (:file-ids params)]
 
     (when (empty? file-ids)
       (ex/raise :type :validation
@@ -177,39 +179,16 @@
 ;; IMPORT
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-(defn- assemble-upload
-  "The package the caller uploaded, assembled into a local file that
-  belongs to this call.
-
-  The command only takes a chunked upload: a plain file upload would mean
-  reading a path the caller named, and the server must never read a file
-  it did not write itself."
-  [cfg profile-id upload-id]
-  (db/tx-run! cfg media/assemble-chunks profile-id upload-id))
-
-(defn- resolve-version
-  "The version of the package: what the caller says, or what the header
-  of the file says."
-  [path version]
-  (or version
-      (case (bfc/parse-file-format path)
-        :binfile-v3 3
-        1)))
-
 (sv/defmethod ::create-import-binfile-job
   "Create a durable job that imports a `.penpot` package into a project.
 
-  The package arrives as a chunked upload, which the server assembles
-  itself: the command never reads a path the caller names. The package is
-  then checked and stored as the resource of the job, so any worker can
-  consume it by `resource_id`. The job is created, not run, and the caller
-  follows it by its id."
+  The caller supplies an owned, complete chunked upload. The worker
+  assembles and checks its package; this command never reads a caller
+  supplied path or the uploaded blobs."
   {::doc/added "2.20"
    ::webhooks/event? true
    ::sm/params schema:create-import-binfile-job
    ::sm/result schema:job-summary
-   ;; assembling the upload and storing the package happens here, in the
-   ;; request: the same limit the legacy import command declares
    ::climit/id [[:create-import-binfile-job/by-profile ::rpc/profile-id]
                 [:create-import-binfile-job/global]]}
   [cfg {:keys [::rpc/profile-id] :as envelope}]
@@ -227,62 +206,21 @@
     (quotes/check! cfg {::quotes/id ::quotes/import-jobs-per-profile
                         ::quotes/profile-id profile-id})
 
-    ;; the shape of what the caller sent is checked before the upload
-    ;; is assembled: the version is known good here (the create schema
-    ;; rejects one out of range, and the caller may omit it), so the
-    ;; merged map below only adds what the package says
-    (jobs/validate-params job-def (assoc given :version (or (:version given) 1)))
-
-    (let [file (assemble-upload cfg profile-id (:upload-id envelope))
-          path (:path file)]
-
-      ;; everything that happens once the upload is on disk belongs to
-      ;; this try: a failure anywhere in it must not leave the temporary
-      ;; file behind
-      ;;
-      ;; the version and the manifest metadata are resolved here, in the
-      ;; command, and not in the job: only the creation path reads the
-      ;; package, and the job keeps what the audit will show
-      (try
-        (let [version  (resolve-version path (:version given))
-              manifest (when (= 3 version)
-                         (bf.v3/get-manifest cfg path))
-              ;; the manifest may name the tool that produced the package
-              ;; with either spelling: resolve it once, for the params and
-              ;; for the audit
-              referer  (or (:referer manifest) (:refer manifest))
-              params   (cond-> (assoc given :version version)
-                         manifest
-                         (assoc :generated-by (:generated-by manifest)
-                                :referer referer))]
-
-          ;; the params are complete here: the version came from the
-          ;; caller or from the package, and the manifest filled the audit
-          (jobs/validate-params job-def params)
-
-          (let [staged (js/put-resource cfg profile-id
-                                        {:content  (sto/content path)
-                                         :filename "package.penpot"
-                                         :mtype    "application/zip"})]
-            (try
-              (let [summary (get-job-summary cfg (submit-job cfg job-def :import-binfile params profile-id
-                                                             :resource-id (:resource-id staged)))]
-                (with-meta summary
-                  {::audit/props {:job-id      (:id summary)
-                                  :generated-by (:generated-by manifest)
-                                  :referer      referer}}))
-
-              (catch Throwable cause
-                ;; the job never came to own the package, so it must not be
-                ;; left for the storage GC to find late
-                (js/release-resource cfg (:resource-id staged))
-                (throw cause)))))
-
-        (finally
-          ;; the assembled file belongs to this call: the package is
-          ;; already in storage by the time we get here, or the creation
-          ;; failed and it is of no use to anyone
-          (fs/delete path))))))
+    (let [{:keys [summary team-id]}
+          (db/tx-run! cfg
+                      (fn [tx-cfg]
+                        (let [_       (media/validate-upload-session tx-cfg profile-id (:upload-id envelope))
+                              project (projects/get-project-for-update tx-cfg project-id)
+                              _       (projects/check-edition-permissions! tx-cfg profile-id project-id)
+                              team-id (:team-id project)
+                              params  (assoc given :team-id team-id :upload-id (:upload-id envelope))
+                              params  (jobs/validate-params job-def params)
+                              job-id  (submit-job tx-cfg job-def :import-binfile params profile-id)]
+                          {:summary (get-job-summary tx-cfg job-id)
+                           :team-id team-id})))]
+      (with-meta summary
+        {::audit/props {:job-id (:id summary)
+                        :team-id team-id}}))))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; READ

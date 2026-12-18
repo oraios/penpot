@@ -230,6 +230,18 @@ fn set_pixel_precision(transform: &mut Matrix, bounds: &mut Bounds, snap: SnapGe
     }
 }
 
+/// Which axes of `shape` (width, height) its parent layout sizes with Fill.
+fn layout_fill_axes(shape: &Shape, shapes: ShapesPoolRef) -> (bool, bool) {
+    let in_layout = shape
+        .parent_id
+        .and_then(|id| shapes.get(&id))
+        .is_some_and(|parent| parent.has_layout());
+    (
+        in_layout && shape.is_layout_horizontal_fill(),
+        in_layout && shape.is_layout_vertical_fill(),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn propagate_transform(
     entry: TransformEntry,
@@ -267,17 +279,27 @@ fn propagate_transform(
                 shape_bounds_after.width(),
                 shape_bounds_after.height(),
             );
+            // A Fill axis belongs to the parent layout: keep the size it gave.
+            let (fill_width, fill_height) = layout_fill_axes(shape, shapes);
             match text_content.grow_type() {
                 GrowType::AutoHeight => {
                     let height_before = text_content.size.height;
-                    let new_height = if width_changed {
+                    let measured_height = if width_changed {
                         let mut clone = text_content.clone();
                         clone.update_layout(resized_selrect);
                         clone.size.height
                     } else {
                         height_before
                     };
-                    if !is_close_to(height_before, new_height) && reflowed_shapes.insert(shape.id) {
+                    let new_height = if fill_height {
+                        shape_bounds_after.height()
+                    } else {
+                        measured_height
+                    };
+                    if !fill_height
+                        && !is_close_to(height_before, measured_height)
+                        && reflowed_shapes.insert(shape.id)
+                    {
                         entries.push_back(Modifier::reflow(shape.id, false));
 
                         if let Some(parent_id) = shape.parent_id {
@@ -300,15 +322,25 @@ fn propagate_transform(
                 GrowType::AutoWidth => {
                     let width_before = text_content.width();
                     let height_before = text_content.size.height;
-                    let (new_width, new_height) = if height_changed {
+                    let (measured_width, measured_height) = if height_changed {
                         let mut clone = text_content.clone();
                         clone.update_layout(resized_selrect);
                         (clone.width(), clone.size.height)
                     } else {
                         (width_before, height_before)
                     };
-                    if (!is_close_to(width_before, new_width)
-                        || !is_close_to(height_before, new_height))
+                    let new_width = if fill_width {
+                        shape_bounds_after.width()
+                    } else {
+                        measured_width
+                    };
+                    let new_height = if fill_height {
+                        shape_bounds_after.height()
+                    } else {
+                        measured_height
+                    };
+                    if ((!fill_width && !is_close_to(width_before, measured_width))
+                        || (!fill_height && !is_close_to(height_before, measured_height)))
                         && reflowed_shapes.insert(shape.id)
                     {
                         entries.push_back(Modifier::reflow(shape.id, false));
@@ -611,7 +643,9 @@ pub fn propagate_modifiers(
 mod tests {
     use super::*;
 
+    use crate::globals::TestRenderResourcesGuard;
     use crate::math::{Matrix, Point};
+    use crate::render::RenderResources;
     use crate::shapes::*;
     use crate::state::ShapesPool;
 
@@ -1206,12 +1240,16 @@ mod tests {
         ));
     }
 
-    /// Size of an auto-size 500x300 frame with one 100x50 child, after reflow.
-    /// Grids get two fixed 100px columns and one fixed 50px row.
-    fn auto_frame_size(layout: TestLayout, child: Child) -> (f32, f32) {
+    /// An auto-size frame with one 100x50 child. Grids get two fixed 100px
+    /// columns and one fixed 50px row.
+    fn add_auto_frame(
+        layout: TestLayout,
+        child: Child,
+        frame_rect: (f32, f32, f32, f32),
+    ) -> (State, Uuid) {
         let mut state = State::new();
         state.shapes.initialize(10);
-        let frame = add_shape(&mut state, None, (0.0, 0.0, 500.0, 300.0), layout);
+        let frame = add_shape(&mut state, None, frame_rect, layout);
         let rect = (10.0, 10.0, 110.0, 60.0);
         let child_id = add_shape(&mut state, Some(frame), rect, TestLayout::None);
         match child {
@@ -1243,6 +1281,12 @@ mod tests {
                 }]);
             }
         }
+        (state, frame)
+    }
+
+    /// Size of an auto-size 500x300 frame with one 100x50 child, after reflow.
+    fn auto_frame_size(layout: TestLayout, child: Child) -> (f32, f32) {
+        let (state, frame) = add_auto_frame(layout, child, (0.0, 0.0, 500.0, 300.0));
         let result = reflow(&state, frame);
         size_after(&state, &result, frame)
     }
@@ -1263,5 +1307,873 @@ mod tests {
         assert_size(auto_frame_size(TestLayout::Grid, Absolute), (500.0, 300.0));
         // Grid takes its size from its tracks; hidden children still count.
         assert_size(auto_frame_size(TestLayout::Grid, Hidden), (200.0, 50.0));
+    }
+
+    // ---- Minimum and maximum sizes of a board sized by its content
+
+    /// `(x, y, width, height)`
+    type Xywh = (f32, f32, f32, f32);
+
+    #[derive(Clone, Copy, Default)]
+    struct SizeLimits {
+        min_w: Option<f32>,
+        max_w: Option<f32>,
+        min_h: Option<f32>,
+        max_h: Option<f32>,
+    }
+
+    const NO_LIMITS: SizeLimits = SizeLimits {
+        min_w: None,
+        max_w: None,
+        min_h: None,
+        max_h: None,
+    };
+
+    fn set_size_limits(state: &mut State, id: Uuid, limits: SizeLimits) {
+        let item = shape_mut(state, id).layout_item.as_mut().unwrap();
+        item.min_w = limits.min_w;
+        item.max_w = limits.max_w;
+        item.min_h = limits.min_h;
+        item.max_h = limits.max_h;
+    }
+
+    fn set_flex(
+        state: &mut State,
+        id: Uuid,
+        direction: FlexDirection,
+        wrap_type: WrapType,
+        align_items: AlignItems,
+        justify_content: JustifyContent,
+    ) {
+        shape_mut(state, id).set_flex_layout_data(
+            direction,
+            0.0,
+            0.0,
+            align_items,
+            AlignContent::Start,
+            JustifyItems::Start,
+            justify_content,
+            wrap_type,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+    }
+
+    /// A grid with one track of `track` on each axis and a single cell holding `child`.
+    fn set_single_cell_grid(
+        state: &mut State,
+        id: Uuid,
+        track: GridTrack,
+        child: Uuid,
+        (align_items, align_content): (AlignItems, AlignContent),
+        (justify_items, justify_content): (JustifyItems, JustifyContent),
+    ) {
+        let shape = shape_mut(state, id);
+        shape.set_grid_layout_data(
+            GridDirection::Row,
+            0.0,
+            0.0,
+            align_items,
+            align_content,
+            justify_items,
+            justify_content,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        shape.set_grid_columns(vec![track.clone()]);
+        shape.set_grid_rows(vec![track]);
+        shape.set_grid_cells(vec![GridCell {
+            row: 1,
+            row_span: 1,
+            column: 1,
+            column_span: 1,
+            align_self: None,
+            justify_self: None,
+            shape: Some(child),
+        }]);
+    }
+
+    /// The bounds `(x, y, width, height)` of `id` after the reflow.
+    fn bounds_after(state: &State, result: &[TransformEntry], id: Uuid) -> Xywh {
+        let mut bounds = state.shapes.get_raw(&id).unwrap().bounds();
+        if let Some(entry) = result.iter().find(|e| e.id == id) {
+            bounds = bounds.transform(&entry.transform);
+        }
+        (
+            bounds.min_x(),
+            bounds.min_y(),
+            bounds.width(),
+            bounds.height(),
+        )
+    }
+
+    fn assert_bounds(actual: Xywh, expected: Xywh, what: &str) {
+        let (x, y, w, h) = actual;
+        let (ex, ey, ew, eh) = expected;
+        assert!(
+            is_close_to(x, ex) && is_close_to(y, ey) && is_close_to(w, ew) && is_close_to(h, eh),
+            "{what}: got ({x}, {y}) {w}x{h}, expected ({ex}, {ey}) {ew}x{eh}"
+        );
+    }
+
+    /// Bounds of a 500x300 flex board sized by its content and of its 100x50 child, after reflow.
+    fn auto_flex_bounds(
+        direction: FlexDirection,
+        alignment: (AlignItems, JustifyContent),
+        limits: SizeLimits,
+    ) -> (Xywh, Xywh) {
+        let mut state = State::new();
+        state.shapes.initialize(10);
+        let board = add_shape(&mut state, None, (0.0, 0.0, 500.0, 300.0), TestLayout::Flex);
+        let rect = (10.0, 10.0, 110.0, 60.0);
+        let child = add_shape(&mut state, Some(board), rect, TestLayout::None);
+        let (align_items, justify_content) = alignment;
+        set_flex(
+            &mut state,
+            board,
+            direction,
+            WrapType::NoWrap,
+            align_items,
+            justify_content,
+        );
+        set_size_limits(&mut state, board, limits);
+
+        let result = reflow(&state, board);
+        (
+            bounds_after(&state, &result, board),
+            bounds_after(&state, &result, child),
+        )
+    }
+
+    const START: (AlignItems, JustifyContent) = (AlignItems::Start, JustifyContent::Start);
+    const CENTER: (AlignItems, JustifyContent) = (AlignItems::Center, JustifyContent::Center);
+    const END: (AlignItems, JustifyContent) = (AlignItems::End, JustifyContent::End);
+
+    #[test]
+    fn test_auto_flex_board_keeps_its_min_and_max_sizes() {
+        for direction in [FlexDirection::Row, FlexDirection::Column] {
+            let size = |limits| auto_flex_bounds(direction, START, limits).0;
+
+            assert_bounds(size(NO_LIMITS), (0.0, 0.0, 100.0, 50.0), "content");
+
+            let min = SizeLimits {
+                min_w: Some(200.0),
+                min_h: Some(120.0),
+                ..NO_LIMITS
+            };
+            assert_bounds(size(min), (0.0, 0.0, 200.0, 120.0), "minimum");
+
+            let max = SizeLimits {
+                max_w: Some(60.0),
+                max_h: Some(30.0),
+                ..NO_LIMITS
+            };
+            assert_bounds(size(max), (0.0, 0.0, 60.0, 30.0), "maximum");
+
+            // Limits the content already respects change nothing
+            let loose = SizeLimits {
+                min_w: Some(10.0),
+                max_w: Some(400.0),
+                min_h: Some(10.0),
+                max_h: Some(400.0),
+            };
+            assert_bounds(size(loose), (0.0, 0.0, 100.0, 50.0), "loose limits");
+        }
+    }
+
+    #[test]
+    fn test_auto_flex_board_minimum_wins_over_a_smaller_maximum() {
+        // As in CSS, where `min-width: 200px; max-width: 60px` gives 200px
+        let conflicting = SizeLimits {
+            min_w: Some(200.0),
+            max_w: Some(60.0),
+            min_h: Some(120.0),
+            max_h: Some(30.0),
+        };
+        for direction in [FlexDirection::Row, FlexDirection::Column] {
+            let (board, _) = auto_flex_bounds(direction, START, conflicting);
+            assert_bounds(board, (0.0, 0.0, 200.0, 120.0), "conflicting limits");
+        }
+    }
+
+    #[test]
+    fn test_auto_flex_board_keeps_the_minimum_size_under_a_zero_maximum() {
+        let zero = SizeLimits {
+            max_w: Some(0.0),
+            ..NO_LIMITS
+        };
+        for direction in [FlexDirection::Row, FlexDirection::Column] {
+            let (board, _) = auto_flex_bounds(direction, START, zero);
+            assert_bounds(board, (0.0, 0.0, 0.01, 50.0), "zero maximum");
+        }
+    }
+
+    #[test]
+    fn test_auto_flex_board_aligns_children_in_its_constrained_size() {
+        let min = SizeLimits {
+            min_w: Some(200.0),
+            min_h: Some(120.0),
+            ..NO_LIMITS
+        };
+        let max = SizeLimits {
+            max_w: Some(60.0),
+            max_h: Some(30.0),
+            ..NO_LIMITS
+        };
+        for direction in [FlexDirection::Row, FlexDirection::Column] {
+            let child = |alignment, limits| auto_flex_bounds(direction, alignment, limits).1;
+
+            assert_bounds(
+                child(START, min),
+                (0.0, 0.0, 100.0, 50.0),
+                "start in minimum",
+            );
+            assert_bounds(
+                child(CENTER, min),
+                (50.0, 35.0, 100.0, 50.0),
+                "center in minimum",
+            );
+            assert_bounds(
+                child(END, min),
+                (100.0, 70.0, 100.0, 50.0),
+                "end in minimum",
+            );
+            assert_bounds(
+                child(CENTER, max),
+                (-20.0, -10.0, 100.0, 50.0),
+                "center in maximum",
+            );
+        }
+    }
+
+    /// Bounds of a wrapping flex board sized by its content and of its two children, after
+    /// reflow: 80x20 children in a row, 20x80 ones in a column.
+    fn auto_wrap_bounds(direction: FlexDirection, limits: SizeLimits) -> (Xywh, Vec<Xywh>) {
+        let mut state = State::new();
+        state.shapes.initialize(10);
+        let board = add_shape(&mut state, None, (0.0, 0.0, 500.0, 300.0), TestLayout::Flex);
+        let (w, h) = if matches!(direction, FlexDirection::Row) {
+            (80.0, 20.0)
+        } else {
+            (20.0, 80.0)
+        };
+        let children: Vec<Uuid> = (0..2)
+            .map(|_| add_shape(&mut state, Some(board), (0.0, 0.0, w, h), TestLayout::None))
+            .collect();
+        set_flex(
+            &mut state,
+            board,
+            direction,
+            WrapType::Wrap,
+            AlignItems::Start,
+            JustifyContent::Start,
+        );
+        set_size_limits(&mut state, board, limits);
+
+        let result = reflow(&state, board);
+        let mut children: Vec<_> = children
+            .iter()
+            .map(|id| bounds_after(&state, &result, *id))
+            .collect();
+        children.sort_by(|a, b| (a.0, a.1).partial_cmp(&(b.0, b.1)).unwrap());
+        (bounds_after(&state, &result, board), children)
+    }
+
+    #[test]
+    fn test_auto_flex_board_wraps_in_its_maximum_main_size() {
+        let row_max = SizeLimits {
+            max_w: Some(100.0),
+            ..NO_LIMITS
+        };
+        let (board, children) = auto_wrap_bounds(FlexDirection::Row, row_max);
+        assert_bounds(board, (0.0, 0.0, 100.0, 40.0), "row board");
+        assert_bounds(children[0], (0.0, 0.0, 80.0, 20.0), "row first child");
+        assert_bounds(children[1], (0.0, 20.0, 80.0, 20.0), "row second child");
+
+        let column_max = SizeLimits {
+            max_h: Some(100.0),
+            ..NO_LIMITS
+        };
+        let (board, children) = auto_wrap_bounds(FlexDirection::Column, column_max);
+        assert_bounds(board, (0.0, 0.0, 40.0, 100.0), "column board");
+        assert_bounds(children[0], (0.0, 0.0, 20.0, 80.0), "column first child");
+        assert_bounds(children[1], (20.0, 0.0, 20.0, 80.0), "column second child");
+
+        // Without a maximum, the children stay on one track
+        let (board, _) = auto_wrap_bounds(FlexDirection::Row, NO_LIMITS);
+        assert_bounds(board, (0.0, 0.0, 160.0, 20.0), "row board without maximum");
+    }
+
+    #[test]
+    fn test_auto_flex_board_across_size_after_wrapping_keeps_its_limits() {
+        // The two tracks need 40, the across size is then limited
+        let max = SizeLimits {
+            max_w: Some(100.0),
+            max_h: Some(30.0),
+            ..NO_LIMITS
+        };
+        let (board, _) = auto_wrap_bounds(FlexDirection::Row, max);
+        assert_bounds(board, (0.0, 0.0, 100.0, 30.0), "maximum across size");
+
+        let min = SizeLimits {
+            max_w: Some(100.0),
+            min_h: Some(60.0),
+            ..NO_LIMITS
+        };
+        let (board, children) = auto_wrap_bounds(FlexDirection::Row, min);
+        assert_bounds(board, (0.0, 0.0, 100.0, 60.0), "minimum across size");
+        assert_bounds(children[1], (0.0, 20.0, 80.0, 20.0), "second track");
+
+        // A minimum below the size of the tracks keeps it
+        let row_min = SizeLimits {
+            max_w: Some(100.0),
+            min_h: Some(30.0),
+            ..NO_LIMITS
+        };
+        let (board, children) = auto_wrap_bounds(FlexDirection::Row, row_min);
+        assert_bounds(
+            board,
+            (0.0, 0.0, 100.0, 40.0),
+            "row minimum below the tracks",
+        );
+        assert_bounds(children[1], (0.0, 20.0, 80.0, 20.0), "row second track");
+
+        let column_min = SizeLimits {
+            max_h: Some(100.0),
+            min_w: Some(30.0),
+            ..NO_LIMITS
+        };
+        let (board, children) = auto_wrap_bounds(FlexDirection::Column, column_min);
+        assert_bounds(
+            board,
+            (0.0, 0.0, 40.0, 100.0),
+            "column minimum below the tracks",
+        );
+        assert_bounds(children[1], (20.0, 0.0, 20.0, 80.0), "column second track");
+    }
+
+    #[test]
+    fn test_auto_flex_child_board_keeps_conflicting_limits_like_css() {
+        // A board inside a layout gets `min-height` and `max-height` in the generated CSS,
+        // where the minimum wins
+        let mut state = State::new();
+        state.shapes.initialize(10);
+        let parent = add_shape(&mut state, None, (0.0, 0.0, 500.0, 300.0), TestLayout::Flex);
+        let board = add_shape(
+            &mut state,
+            Some(parent),
+            (0.0, 0.0, 100.0, 50.0),
+            TestLayout::Flex,
+        );
+        add_shape(
+            &mut state,
+            Some(board),
+            (0.0, 0.0, 100.0, 50.0),
+            TestLayout::None,
+        );
+        {
+            let item = shape_mut(&mut state, board).layout_item.as_mut().unwrap();
+            item.h_sizing = Sizing::Auto;
+            item.v_sizing = Sizing::Auto;
+        }
+        let conflicting = SizeLimits {
+            min_w: Some(200.0),
+            max_w: Some(60.0),
+            min_h: Some(80.0),
+            max_h: Some(30.0),
+        };
+        set_size_limits(&mut state, board, conflicting);
+
+        let result = reflow(&state, board);
+        assert_bounds(
+            bounds_after(&state, &result, board),
+            (0.0, 0.0, 200.0, 80.0),
+            "board",
+        );
+        assert_bounds(
+            bounds_after(&state, &result, parent),
+            (0.0, 0.0, 200.0, 80.0),
+            "parent sized by the board",
+        );
+    }
+
+    #[test]
+    fn test_auto_flex_board_wraps_an_oversized_first_child_without_an_empty_track() {
+        // The maximum makes the main size smaller than the only child: no empty track
+        // (and no gap) before it
+        for direction in [FlexDirection::Row, FlexDirection::Column] {
+            let is_row = matches!(direction, FlexDirection::Row);
+            let mut state = State::new();
+            state.shapes.initialize(10);
+            let board = add_shape(&mut state, None, (0.0, 0.0, 500.0, 300.0), TestLayout::Flex);
+            let (w, h) = if is_row { (120.0, 20.0) } else { (20.0, 120.0) };
+            let child = add_shape(&mut state, Some(board), (0.0, 0.0, w, h), TestLayout::None);
+            shape_mut(&mut state, board).set_flex_layout_data(
+                direction,
+                10.0,
+                10.0,
+                AlignItems::Start,
+                AlignContent::Start,
+                JustifyItems::Start,
+                JustifyContent::Start,
+                WrapType::Wrap,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            );
+            let limits = if is_row {
+                SizeLimits {
+                    max_w: Some(100.0),
+                    ..NO_LIMITS
+                }
+            } else {
+                SizeLimits {
+                    max_h: Some(100.0),
+                    ..NO_LIMITS
+                }
+            };
+            set_size_limits(&mut state, board, limits);
+
+            let result = reflow(&state, board);
+            let expected_board = if is_row {
+                (0.0, 0.0, 100.0, 20.0)
+            } else {
+                (0.0, 0.0, 20.0, 100.0)
+            };
+            assert_bounds(
+                bounds_after(&state, &result, board),
+                expected_board,
+                "board",
+            );
+            assert_bounds(
+                bounds_after(&state, &result, child),
+                (0.0, 0.0, w, h),
+                "child",
+            );
+        }
+    }
+
+    /// Bounds of a 50x50 grid board sized by its content, with one `track` on each axis,
+    /// and of its 50x50 child, after reflow.
+    fn auto_grid_bounds(track: GridTrack, aligned: bool, limits: SizeLimits) -> (Xywh, Xywh) {
+        let mut state = State::new();
+        state.shapes.initialize(10);
+        let board = add_shape(&mut state, None, (0.0, 0.0, 50.0, 50.0), TestLayout::Grid);
+        let rect = (0.0, 0.0, 50.0, 50.0);
+        let child = add_shape(&mut state, Some(board), rect, TestLayout::None);
+        let (align, justify) = if aligned {
+            (
+                (AlignItems::Center, AlignContent::Center),
+                (JustifyItems::Center, JustifyContent::Center),
+            )
+        } else {
+            (
+                (AlignItems::Start, AlignContent::Start),
+                (JustifyItems::Start, JustifyContent::Start),
+            )
+        };
+        set_single_cell_grid(&mut state, board, track, child, align, justify);
+        set_size_limits(&mut state, board, limits);
+
+        let result = reflow(&state, board);
+        (
+            bounds_after(&state, &result, board),
+            bounds_after(&state, &result, child),
+        )
+    }
+
+    const FIXED_50: GridTrack = GridTrack {
+        track_type: GridTrackType::Fixed,
+        value: 50.0,
+    };
+    const ONE_FR: GridTrack = GridTrack {
+        track_type: GridTrackType::Flex,
+        value: 1.0,
+    };
+
+    /// Bounds of a 100x100 grid board sized by its content, with a 50px track on the
+    /// constrained axis, a 50% track on the other one, and a 30x30 child filling the
+    /// 50% track, after reflow. `is_column`: the 50% track is a column instead of a row.
+    fn auto_grid_percent_bounds(is_column: bool, limits: SizeLimits) -> (Xywh, Xywh) {
+        let mut state = State::new();
+        state.shapes.initialize(10);
+        let board = add_shape(&mut state, None, (0.0, 0.0, 100.0, 100.0), TestLayout::Grid);
+        let child = add_shape(
+            &mut state,
+            Some(board),
+            (0.0, 0.0, 30.0, 30.0),
+            TestLayout::None,
+        );
+        {
+            let item = shape_mut(&mut state, child).layout_item.as_mut().unwrap();
+            if is_column {
+                item.h_sizing = Sizing::Fill;
+            } else {
+                item.v_sizing = Sizing::Fill;
+            }
+        }
+        let percent = GridTrack {
+            track_type: GridTrackType::Percent,
+            value: 50.0,
+        };
+        let (columns, rows) = if is_column {
+            (percent, FIXED_50)
+        } else {
+            (FIXED_50, percent)
+        };
+        let shape = shape_mut(&mut state, board);
+        shape.set_grid_columns(vec![columns]);
+        shape.set_grid_rows(vec![rows]);
+        shape.set_grid_cells(vec![GridCell {
+            row: 1,
+            row_span: 1,
+            column: 1,
+            column_span: 1,
+            align_self: None,
+            justify_self: None,
+            shape: Some(child),
+        }]);
+        set_size_limits(&mut state, board, limits);
+
+        let result = reflow(&state, board);
+        (
+            bounds_after(&state, &result, board),
+            bounds_after(&state, &result, child),
+        )
+    }
+
+    #[test]
+    fn test_auto_grid_board_keeps_the_tracks_of_its_unconstrained_axis() {
+        // The 50% row measures 50 in the 100 high board, which then gets 50 high: the
+        // second pass, for the minimum width, keeps that row instead of measuring it again
+        // in the new height (25)
+        let min_w = SizeLimits {
+            min_w: Some(200.0),
+            ..NO_LIMITS
+        };
+        let (board, child) = auto_grid_percent_bounds(false, min_w);
+        assert_bounds(board, (0.0, 0.0, 200.0, 50.0), "board, percent row");
+        assert_bounds(
+            child,
+            (0.0, 0.0, 30.0, 50.0),
+            "child filling the percent row",
+        );
+
+        // The same row as without limits
+        let (board, child) = auto_grid_percent_bounds(false, NO_LIMITS);
+        assert_bounds(
+            board,
+            (0.0, 0.0, 50.0, 50.0),
+            "board, percent row, no limits",
+        );
+        assert_bounds(
+            child,
+            (0.0, 0.0, 30.0, 50.0),
+            "child filling the percent row, no limits",
+        );
+
+        let min_h = SizeLimits {
+            min_h: Some(200.0),
+            ..NO_LIMITS
+        };
+        let (board, child) = auto_grid_percent_bounds(true, min_h);
+        assert_bounds(board, (0.0, 0.0, 50.0, 200.0), "board, percent column");
+        assert_bounds(
+            child,
+            (0.0, 0.0, 50.0, 30.0),
+            "child filling the percent column",
+        );
+    }
+
+    #[test]
+    fn test_auto_grid_board_keeps_its_min_and_max_sizes() {
+        let size = |limits| auto_grid_bounds(FIXED_50, false, limits).0;
+
+        assert_bounds(size(NO_LIMITS), (0.0, 0.0, 50.0, 50.0), "content");
+
+        let min = SizeLimits {
+            min_w: Some(200.0),
+            min_h: Some(120.0),
+            ..NO_LIMITS
+        };
+        assert_bounds(size(min), (0.0, 0.0, 200.0, 120.0), "minimum");
+
+        let max = SizeLimits {
+            max_w: Some(30.0),
+            max_h: Some(20.0),
+            ..NO_LIMITS
+        };
+        assert_bounds(size(max), (0.0, 0.0, 30.0, 20.0), "maximum");
+
+        let conflicting = SizeLimits {
+            min_w: Some(200.0),
+            max_w: Some(30.0),
+            min_h: Some(120.0),
+            max_h: Some(20.0),
+        };
+        assert_bounds(size(conflicting), (0.0, 0.0, 200.0, 120.0), "conflicting");
+    }
+
+    #[test]
+    fn test_auto_grid_board_keeps_the_minimum_size_under_a_zero_maximum() {
+        let zero = SizeLimits {
+            max_w: Some(0.0),
+            ..NO_LIMITS
+        };
+        let (board, _) = auto_grid_bounds(FIXED_50, false, zero);
+        assert_bounds(board, (0.0, 0.0, 0.01, 50.0), "zero maximum");
+    }
+
+    #[test]
+    fn test_auto_grid_board_places_tracks_in_its_constrained_size() {
+        let min = SizeLimits {
+            min_w: Some(200.0),
+            min_h: Some(120.0),
+            ..NO_LIMITS
+        };
+
+        // Centered 50px tracks: the child is centered in the minimum size
+        let (_, child) = auto_grid_bounds(FIXED_50, true, min);
+        assert_bounds(child, (75.0, 35.0, 50.0, 50.0), "centered fixed tracks");
+
+        // Start tracks stay at the start
+        let (_, child) = auto_grid_bounds(FIXED_50, false, min);
+        assert_bounds(child, (0.0, 0.0, 50.0, 50.0), "start fixed tracks");
+
+        // A 1fr track takes the whole minimum size, the child is centered in its cell
+        let (board, child) = auto_grid_bounds(ONE_FR, true, min);
+        assert_bounds(board, (0.0, 0.0, 200.0, 120.0), "board with 1fr tracks");
+        assert_bounds(child, (75.0, 35.0, 50.0, 50.0), "child in 1fr tracks");
+
+        // Without limits, the 1fr track keeps the size of its content
+        let (board, child) = auto_grid_bounds(ONE_FR, true, NO_LIMITS);
+        assert_bounds(
+            board,
+            (0.0, 0.0, 50.0, 50.0),
+            "board with 1fr tracks, no limits",
+        );
+        assert_bounds(
+            child,
+            (0.0, 0.0, 50.0, 50.0),
+            "child in 1fr tracks, no limits",
+        );
+    }
+
+    /// Reflows an auto-size frame flattened to `frame_rect` and checks that
+    /// its transform is finite and grows it to fit its child. CLJS applies
+    /// that transform to a flat shape's selrect, which keeps a side of at
+    /// least 0.01, so the size is measured on that rect.
+    fn assert_flat_auto_frame_grows(
+        layout: TestLayout,
+        direction: FlexDirection,
+        frame_rect: (f32, f32, f32, f32),
+        expected: (f32, f32),
+    ) {
+        let (mut state, frame) = add_auto_frame(layout, Child::InFlow, frame_rect);
+        if matches!(layout, TestLayout::Flex) {
+            let (align, justify) = (AlignItems::Start, JustifyContent::Start);
+            let (content, items) = (AlignContent::Start, JustifyItems::Start);
+            shape_mut(&mut state, frame).set_flex_layout_data(
+                direction,
+                0.0,
+                0.0,
+                align,
+                content,
+                items,
+                justify,
+                WrapType::NoWrap,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            );
+        }
+
+        let result = reflow(&state, frame);
+
+        for entry in &result {
+            assert!(entry.transform.is_finite(), "{} not finite", entry.id);
+        }
+        let (left, top, right, bottom) = frame_rect;
+        let selrect = math::Rect::from_xywh(
+            left,
+            top,
+            f32::max(0.01, right - left),
+            f32::max(0.01, bottom - top),
+        );
+        let transform = result.iter().find(|e| e.id == frame).unwrap().transform;
+        let bounds = Bounds::from_rect(&selrect).transform(&transform);
+        assert_size((bounds.width(), bounds.height()), expected);
+    }
+
+    #[test]
+    fn test_flat_auto_flex_frame_keeps_finite_transforms() {
+        let (row, column) = (FlexDirection::Row, FlexDirection::Column);
+        let flat_height = (0.0, 0.0, 500.0, 0.0);
+        let flat_width = (0.0, 0.0, 0.0, 300.0);
+        assert_flat_auto_frame_grows(TestLayout::Flex, row, flat_height, (100.0, 50.0));
+        assert_flat_auto_frame_grows(TestLayout::Flex, column, flat_width, (100.0, 50.0));
+    }
+
+    #[test]
+    fn test_flat_auto_grid_frame_keeps_finite_transforms() {
+        let row = FlexDirection::Row;
+        let flat_height = (0.0, 0.0, 500.0, 0.0);
+        let flat_width = (0.0, 0.0, 0.0, 300.0);
+        assert_flat_auto_frame_grows(TestLayout::Grid, row, flat_height, (200.0, 50.0));
+        assert_flat_auto_frame_grows(TestLayout::Grid, row, flat_width, (200.0, 50.0));
+    }
+
+    /// An absolute child keeps its size when its flat auto-size parent
+    /// grows: its constraints see the parent with the size CLJS gives it.
+    fn assert_absolute_child_of_flat_frame_keeps_size(
+        layout: TestLayout,
+        frame_rect: (f32, f32, f32, f32),
+    ) {
+        let (mut state, frame) = add_auto_frame(layout, Child::InFlow, frame_rect);
+        let rect = (0.0, 0.0, 30.0, 20.0);
+        let absolute = add_shape(&mut state, Some(frame), rect, TestLayout::None);
+        set_absolute(&mut state, absolute);
+
+        let result = reflow(&state, frame);
+
+        assert_size(size_after(&state, &result, absolute), (30.0, 20.0));
+    }
+
+    #[test]
+    fn test_absolute_child_of_flat_auto_frame_keeps_size() {
+        let flat_height = (0.0, 0.0, 500.0, 0.0);
+        let flat_width = (0.0, 0.0, 0.0, 300.0);
+        for layout in [TestLayout::Flex, TestLayout::Grid] {
+            assert_absolute_child_of_flat_frame_keeps_size(layout, flat_height);
+            assert_absolute_child_of_flat_frame_keeps_size(layout, flat_width);
+        }
+    }
+
+    fn add_text_in_layout(
+        state: &mut State,
+        parent: Uuid,
+        grow_type: GrowType,
+        (h_sizing, v_sizing): (Sizing, Sizing),
+        (left, top, right, bottom): (f32, f32, f32, f32),
+    ) -> Uuid {
+        let id = Uuid::new_v4();
+        let mut content =
+            TextContent::new(math::Rect::from_ltrb(left, top, right, bottom), grow_type);
+        content.add_paragraph(crate::shapes::text::tests::test_paragraph(&["hello"]));
+        let shape = state.shapes.add_shape(id);
+        shape.set_shape_type(Type::Text(content));
+        shape.set_selrect(left, top, right, bottom);
+        shape.set_flex_layout_child_data(
+            0.0, 0.0, 0.0, 0.0, h_sizing, v_sizing, None, None, None, None, None, false, None,
+        );
+        shape.set_parent(parent);
+        state.shapes.get_mut(&parent).unwrap().add_child(id);
+        id
+    }
+
+    fn add_flex_frame(
+        state: &mut State,
+        direction: FlexDirection,
+        (left, top, right, bottom): (f32, f32, f32, f32),
+    ) -> Uuid {
+        let id = Uuid::new_v4();
+        let shape = state.shapes.add_shape(id);
+        shape.set_shape_type(Type::Frame(Frame::default()));
+        shape.set_flex_layout_data(
+            direction,
+            0.0,
+            0.0,
+            AlignItems::Start,
+            AlignContent::Start,
+            JustifyItems::Start,
+            JustifyContent::Start,
+            WrapType::NoWrap,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        shape.set_selrect(left, top, right, bottom);
+        id
+    }
+
+    fn measured_size(state: &State, id: Uuid) -> (f32, f32) {
+        let text = state.shapes.get_raw(&id).unwrap().get_text_content();
+        (text.width(), text.size.height)
+    }
+
+    #[test]
+    fn test_auto_width_text_keeps_the_fill_width_of_its_layout() {
+        let mut resources = RenderResources::try_new_headless().expect("headless resources");
+        let _guard = TestRenderResourcesGuard::install(&mut resources);
+        let mut state = State::new();
+        state.shapes.initialize(10);
+        let row = add_flex_frame(&mut state, FlexDirection::Row, (0.0, 0.0, 300.0, 100.0));
+        let text = add_text_in_layout(
+            &mut state,
+            row,
+            GrowType::AutoWidth,
+            (Sizing::Fill, Sizing::Fix),
+            (0.0, 0.0, 50.0, 20.0),
+        );
+        let (measured_w, measured_h) = measured_size(&state, text);
+        assert!(measured_w < 100.0, "measured width {measured_w}");
+
+        let result = reflow(&state, text);
+
+        // The layout owns the width; the text still owns its height.
+        assert_size(size_after(&state, &result, text), (300.0, measured_h));
+    }
+
+    #[test]
+    fn test_auto_height_text_keeps_the_fill_height_of_its_layout() {
+        let mut resources = RenderResources::try_new_headless().expect("headless resources");
+        let _guard = TestRenderResourcesGuard::install(&mut resources);
+        let mut state = State::new();
+        state.shapes.initialize(10);
+        let column = add_flex_frame(&mut state, FlexDirection::Column, (0.0, 0.0, 100.0, 300.0));
+        let text = add_text_in_layout(
+            &mut state,
+            column,
+            GrowType::AutoHeight,
+            (Sizing::Fix, Sizing::Fill),
+            (0.0, 0.0, 100.0, 20.0),
+        );
+        let (_, measured_h) = measured_size(&state, text);
+        assert!(measured_h < 100.0, "measured height {measured_h}");
+
+        let result = reflow(&state, text);
+
+        assert_size(size_after(&state, &result, text), (100.0, 300.0));
+    }
+
+    #[test]
+    fn test_auto_width_text_with_fill_outside_a_layout_keeps_its_measured_width() {
+        let mut resources = RenderResources::try_new_headless().expect("headless resources");
+        let _guard = TestRenderResourcesGuard::install(&mut resources);
+        let mut state = State::new();
+        state.shapes.initialize(10);
+        // A plain frame: a stale Fill sizing from an old layout does not count.
+        let frame = add_shape(&mut state, None, (0.0, 0.0, 300.0, 100.0), TestLayout::None);
+        shape_mut(&mut state, frame).set_shape_type(Type::Frame(Frame::default()));
+        let text = add_text_in_layout(
+            &mut state,
+            frame,
+            GrowType::AutoWidth,
+            (Sizing::Fill, Sizing::Fill),
+            (0.0, 0.0, 50.0, 20.0),
+        );
+        let measured = measured_size(&state, text);
+
+        let entry = TransformEntry::from_input(text, Matrix::scale((4.0, 1.0)));
+        let result = propagate_modifiers(&state, &[entry], PixelPrecision::Disabled).unwrap();
+
+        assert_size(size_after(&state, &result, text), measured);
     }
 }

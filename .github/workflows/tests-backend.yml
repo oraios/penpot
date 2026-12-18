@@ -5,13 +5,14 @@ defaults:
     shell: bash
 
 on:
+  workflow_dispatch:
+
   pull_request:
     paths:
       - 'backend/**'
       - 'common/**'
 
     types:
-      - opened
       - synchronize
       - ready_for_review
 
@@ -25,7 +26,7 @@ on:
       - 'common/**'
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ format('{0}-{1}', github.workflow, github.event.pull_request.number || github.ref) }}
   cancel-in-progress: true
 
 permissions:
@@ -33,7 +34,13 @@ permissions:
 
 jobs:
   test-backend:
-    if: ${{ !github.event.pull_request.draft }}
+    if: >-
+      ${{
+        !github.event.pull_request.draft &&
+        (github.event_name == 'push' ||
+         github.event_name == 'workflow_dispatch' ||
+         contains(github.event.pull_request.labels.*.name, 'ci:run'))
+      }}
     permissions:
       contents: read
       pull-requests: write  # coverage comment on the PR
@@ -78,7 +85,11 @@ jobs:
       - name: Lint
         working-directory: ./backend
         run: |
-          clj-kondo --parallel --lint ../common/src/ src/
+          clj-kondo \
+            --fail-level error \
+            --config-dir ../.clj-kondo \
+            --parallel \
+            --lint ../common/src/ src/
 
       - name: Tests
         working-directory: ./backend
@@ -94,7 +105,7 @@ jobs:
 
         run: |
           mkdir -p /tmp/penpot;
-          clojure -M:dev:test:coverage
+          clojure -Sthreads 1 -M:dev:test:coverage
 
       - name: Coverage summary
         if: ${{ !cancelled() && hashFiles('backend/target/coverage/lcov.info') != '' }}

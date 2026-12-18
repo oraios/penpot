@@ -89,6 +89,8 @@ PENPOT_EMAIL_DOMAIN_WHITELIST: path/to/whitelist.txt
 PENPOT_EMAIL_DOMAIN_BLACKLIST: path/to/blacklist.txt
 ```
 
+Blank lines in these files are ignored. A whitelist file with no domains does not restrict registration unless domains are also set in `PENPOT_REGISTRATION_DOMAIN_WHITELIST`.
+
 __Since version 2.1__
 
 Email whitelisting should be explicitly
@@ -123,11 +125,14 @@ To configure the authentication with third-party auth providers you will need to
 configure Penpot and set the correct callback of your Penpot instance in the auth-provider
 configuration.
 
-The callback has the following format:
+Append `api/auth/oidc/callback` to the public URL with a single `/` between
+them. Register the exact URL, including any configured subpath:
 
-```html
-https://<your_domain>/api/auth/oidc/callback
-```
+- Public URL `https://mycompany.com/`: `https://mycompany.com/api/auth/oidc/callback`
+- Public URL `https://mycompany.com/penpot/`: `https://mycompany.com/penpot/api/auth/oidc/callback`
+
+If you configure [trusted alternate origins](#trusted-alternate-origins), register
+the callback for each alias as well.
 
 #### Google
 
@@ -357,6 +362,8 @@ checks. This feature prevents repeated password guessing, but anyone who knows
 an email address can lock that account by failing the configured number of
 attempts.
 
+Lockout counters are scoped to the configured tenant and profile. When upgrading from a version that used keys without the tenant, active counters and lockouts reset for the new version. The old keys are not migrated or deleted; they expire according to their Redis TTL, which is renewed on each failed attempt. The window defaults to 15 minutes and can be configured as shown above. Mixed versions split attempts across old and new counters, and rollback has the same risk in reverse. Deploy the change to all backend instances in a coordinated way.
+
 ## Penpot URI
 
 You will need to set the <code class="language-bash">PENPOT_PUBLIC_URI</code> environment variable in case you go to serve Penpot to the users;
@@ -413,6 +420,10 @@ Existing bookmarks and integrations that use the previous root URL must be
 updated. You may also configure a redirect from the previous URL. If the scheme
 or hostname changes in addition to the path, review your authentication provider
 callback URLs and cookie settings. Active users may need to sign in again.
+After upgrading, register the callback with the subpath at the identity provider
+even when the scheme and hostname stay the same. For example, register
+`https://mycompany.com/penpot/api/auth/oidc/callback` for
+`https://mycompany.com/penpot/`.
 
 <p class="advice">
     If you plan to serve Penpot under different domain than `localhost` without HTTPS,
@@ -421,6 +432,114 @@ callback URLs and cookie settings. Active users may need to sign in again.
     not work properly under non-https environments, this unsecure configuration
     may limit the usage of Penpot; as an example, the clipboard does not work with HTTP.
 </p>
+
+### Trusted alternate origins
+
+Use `PENPOT_TRUSTED_ORIGINS` to serve the same Penpot installation on more than
+one domain with a single frontend and a common backend. Give both services the
+same list of aliases. With the official Docker Compose file, set the
+canonical URL in the `x-uri` block. The separate `x-trusted-origins` block
+passes the alias list only to the frontend and backend:
+
+```yaml
+x-uri: &penpot-public-uri
+  PENPOT_PUBLIC_URI: https://mycompany.com/penpot/
+
+x-trusted-origins: &penpot-trusted-origins
+  PENPOT_TRUSTED_ORIGINS: "${PENPOT_TRUSTED_ORIGINS:-}"
+```
+
+Set the alias once in your environment or Compose `.env` file:
+
+```dotenv
+PENPOT_TRUSTED_ORIGINS=https://alt.mycompany.com
+```
+
+Set up DNS and TLS for both names. Configure your reverse proxy or Ingress to
+route `https://mycompany.com/penpot/` and `https://alt.mycompany.com/penpot/` to
+the same frontend, without rewriting the path. Follow the [subpath proxy
+requirements](#serve-penpot-from-a-subpath) for both names. This setting does
+not configure the proxy or share browser sessions between the two domains.
+
+**Only list aliases you control.** Penpot can put the alias in sensitive links,
+such as password reset links. Use HTTPS in production.
+
+- Separate entries with commas or whitespace. Each is a bare HTTP(S) origin
+  (`scheme://host[:port]`): no path (not even a trailing slash), query, fragment,
+  credentials, or wildcard. Matching ignores case and surrounding whitespace.
+  HTTPS with or without `:443` matches the same origin, as does HTTP with or
+  without `:80`. Other ports must match exactly. For IPv6, use the origin
+  as the browser reports it, without a path. For example, use
+  `https://[::1]:9443`, not `https://[0:0:0:0:0:0:0:1]:9443`.
+- At startup, the backend warns about and ignores invalid entries. It also logs
+  one warning if the list contains any valid HTTP origin whose hostname is not
+  `localhost`. Those HTTP entries still work; they do not change the secure
+  session cookie flags.
+- The frontend container writes the list to the existing `config.js` as data.
+  At startup, the frontend uses the browser's origin if it matches the list;
+  otherwise it keeps the canonical URL. On a match, only the scheme, host,
+  and port change. Navigation, assets, and API calls keep the path and trailing
+  slash from the configured base.
+- The frontend sends `X-Penpot-Origin` only on Penpot API calls that need to
+  select the public base, including RPC reads that may lack `Origin` and OIDC
+  login requests. It does not add the header to general HTTP requests for
+  fonts, assets, or external URLs. The backend uses `X-Penpot-Origin` if it
+  matches the list, then tries `Origin`. If neither matches, it uses
+  `PENPOT_PUBLIC_URI`. Generated links keep the configured path.
+- This list does not grant cross-origin browser access. With `enable-cors`,
+  `PENPOT_ALLOWED_ORIGINS` separately controls which origins may make CORS
+  requests. Listing an origin in either setting does not add it to the other.
+
+Register the exact OIDC callback URL for the canonical base and for each alias
+at the identity provider. For example, with `PENPOT_PUBLIC_URI` set to
+`https://mycompany.com/penpot/` and `https://alt.mycompany.com` in the list, register
+both `https://mycompany.com/penpot/api/auth/oidc/callback` and
+`https://alt.mycompany.com/penpot/api/auth/oidc/callback`. If you use SSO logout,
+register the post-logout redirect URL as well. The OIDC callback reuses the
+origin from the signed login state and combines it with the configured path.
+Removing an alias does not invalidate state already signed with it; that state
+expires within four hours. The backend can still redirect the user to the
+removed alias, but if the frontend no longer accepts it, the user may need
+to start a new login on the canonical domain. Changing the configured path
+during a login can also require a new login. MCP OAuth always uses the
+canonical base.
+
+Server-sent events (SSE) keep the full base of the request that opened the stream.
+An export requested through a trusted alias saves the full base in the job's
+parameters for the download link. Without an alias, the export worker uses its
+canonical base. Templated emails save the request's base in the template data
+and the worker uses it when it renders the email. Workers that build new links
+without a saved request base use the canonical `PENPOT_PUBLIC_URI`, as do
+server-to-server calls with no matching origin.
+
+#### Upgrade or roll back the `binfile` workers
+
+Before enabling aliases, upgrade every worker that consumes the `binfile` queue.
+Older workers whose export job schema does not accept `public-uri` reject jobs
+that store an alternate public base.
+
+To roll back to those workers, first disable aliases on the frontend and
+all backend instances that accept requests so no new jobs store an alternate
+base. Keep the upgraded workers
+running until all queued or running export jobs with a saved alternate base
+have finished. Removing an alias does not change jobs already submitted.
+
+#### Retire an alternate domain
+
+1. Remove the alias from `PENPOT_TRUSTED_ORIGINS` on the frontend and backend,
+   and apply the new configuration on all instances. Direct users to the
+   canonical URL for new logins and links.
+2. Review pending mail in Penpot and any downstream mail queues. Stop delivery
+   of sensitive links to the retired domain where possible, and reissue links
+   from the canonical URL if users still need them. Queued mail can still
+   contain the old base after you change the setting.
+3. Keep control of the old domain until any sensitive links and in-flight OIDC
+   logins that reference it are no longer valid. Removing the alias does not
+   revoke links or signed state. Cancel invitations you need to invalidate
+   rather than waiting for them to expire. For flows without a supported
+   way to invalidate an individual link, such as password recovery or email
+   verification, wait for the token to expire. Check the lifetime for each
+   flow; there is no single safe waiting period for all links.
 
 ## Email configuration
 
@@ -466,6 +585,20 @@ If you are not using SMTP configuration and want to log the emails in the consol
 ```bash
 PENPOT_FLAGS: [...] enable-log-emails
 ```
+
+Email bodies can contain sensitive information, such as verification and password reset links. Use this flag only where access to the logs is restricted.
+
+### AWS SNS notifications
+
+If you use AWS SNS to deliver email bounce or complaint notifications, configure `PENPOT_AWS_SNS_TOPIC_ARNS` on the backend with the allowed topic ARNs. Separate multiple ARNs with commas or whitespace:
+
+```bash
+PENPOT_AWS_SNS_TOPIC_ARNS: "arn:aws:sns:us-east-1:123456789012:bounces, arn:aws:sns:us-east-1:123456789012:complaints"
+```
+
+Configure the allow list before deploying this version. If the variable is absent or empty, Penpot starts but rejects notifications from all SNS topics.
+
+Penpot uses Redis for best-effort deduplication of verified SNS notifications. After successful processing, it stores a completion marker for the topic and message ID with a TTL of at most 24 hours. Concurrent deliveries can both be processed, and Redis outages, timeouts, eviction, marker expiry, or a crash before the marker is stored can allow duplicate effects. Deduplication does not guarantee exactly-once processing.
 
 ## Valkey
 
@@ -676,28 +809,40 @@ run `(app.srepl.main/set-online)`. Drain one instance at a time.
 
 ## Backend
 
-This section enumerates the backend only configuration variables.
+This section covers backend configuration variables. Some secret key settings also apply to other services, as noted below.
 
 ### Secret key
 
-The <code class="language-bash">PENPOT_SECRET_KEY</code> envvar serves a master key from which other keys
-for subsystems (eg http sessions, or invitations) are derived.
+The backend requires a stable master key in `PENPOT_SECRET_KEY` or `PENPOT_SECRET_KEY_FILE`. It fails to start if the key is missing or blank; it does not generate or persist one. The backend derives keys for subsystems such as sessions and invitations from this master key. Keep the existing key across upgrades and restarts: changing it can invalidate existing sessions, invitations, and other tokens.
 
-If you don't use it, all created sessions and invitations will become invalid on container restart
-or service restart.
-
-To use it, we recommend using a truly randomly generated 512 bits base64 encoded string here.
-You can generate one with:
+For a new installation, generate a random 512-bit key with:
 
 ```bash
 python3 -c "import secrets; print(secrets.token_urlsafe(64))"
 ```
 
-And configure it:
-```bash
-# Backend
-PENPOT_SECRET_KEY: my-super-secure-key
-```
+Store the result securely and provide it to the backend through `PENPOT_SECRET_KEY`, or set `PENPOT_SECRET_KEY_FILE` to a path readable by the backend process. If the direct variable is present, it takes priority over the file even when it is empty; an empty master key makes the backend fail to start.
+
+**Security warning:** The included Docker Compose file sets `PENPOT_SECRET_KEY` to `change-this-insecure-key`. This is a public, insecure value. Replace it with a random secret in every service that must share the master key. For an existing installation, changing this value can invalidate existing tokens.
+
+#### Service shared keys
+
+The backend accepts independent shared keys for these services. Each direct variable also has the corresponding `_FILE` variant:
+
+| Service | Backend direct variable | Backend file variable |
+| --- | --- | --- |
+| Exporter | `PENPOT_EXPORTER_SHARED_KEY` | `PENPOT_EXPORTER_SHARED_KEY_FILE` |
+| Media processor | `PENPOT_MEDIA_PROCESSOR_SHARED_KEY` | `PENPOT_MEDIA_PROCESSOR_SHARED_KEY_FILE` |
+| Admin Console | `PENPOT_ADMIN_CONSOLE_SHARED_KEY` | `PENPOT_ADMIN_CONSOLE_SHARED_KEY_FILE` |
+| Nexus | `PENPOT_NEXUS_SHARED_KEY` | `PENPOT_NEXUS_SHARED_KEY_FILE` |
+
+If a service key is not set, the backend derives it from the master key. An explicit service key must match between the backend and its consumer. Prefer an independent service key over giving a consumer the master key: access to the master exposes all keys derived from it. Check each other service's own configuration for its supported variables; the backend's support does not imply that every consumer supports the same file variables.
+
+Exporter and media processor accept their respective direct and `_FILE` service variables shown above. When neither is present, they can derive their service key from `PENPOT_SECRET_KEY` or `PENPOT_SECRET_KEY_FILE`. They need access to the master key only when derivation is required. A present direct service variable takes priority over its file and the master, even if empty or whitespace-only. A blank explicit service key disables it on the backend; exporter fails to start with a blank explicit key, while media processor starts without a shared key and rejects protected requests. Media processor also rejects protected requests if no key source is configured.
+
+For each key, a present direct variable takes priority over its `_FILE` variable, even when blank. When used, key files must be readable regular files of at most 4096 bytes. An empty master file path, a missing or invalid file, or a file whose content becomes empty causes a startup error when that source is selected. Exporter and media processor treat an empty service key file path as unset; the backend rejects it if selected. A consumer ignores the master file when it has a higher-priority service key or direct master key. File paths must exist and be readable inside each process or container that uses them; configure the backend and consumer separately.
+
+The backend, exporter, and media processor remove Unicode whitespace and the byte order mark `U+FEFF` from key file contents. This covers `U+0009–U+000D`, `U+0020`, `U+0085`, `U+00A0`, `U+1680`, `U+2000–U+200A`, `U+2028`, `U+2029`, `U+202F`, `U+205F`, and `U+3000`. They apply this rule to file contents, not direct environment variables. For Admin Console and Nexus, configure the same key without whitespace on both sides; do not assume the consumer normalizes files in the same way.
 
 ### Session expiration
 
@@ -937,6 +1082,36 @@ The Docker image also includes a `policy.xml` that acts as a hard ceiling — th
 cannot exceed the limits set in `policy.xml`. The policy also blocks dangerous coders (PS,
 EPS, PDF, XPS) that invoke Ghostscript.
 
+### Import limits
+
+Penpot checks every `.penpot` file it imports against a set of limits, so that a single import cannot exhaust the server's memory or disk. When a file exceeds one, the import fails and the import dialog names the limit and its value.
+
+The browser uploads each file in 25 MiB chunks. The backend accepts a set number of chunks per upload, which caps the size of a single `.penpot` file:
+
+```bash
+# Backend
+PENPOT_QUOTES_UPLOAD_CHUNKS_PER_SESSION: 20   # 20 x 25 MiB = 500 MiB per file
+```
+
+Once the file is uploaded, the backend checks its content. Sizes are in bytes and count the uncompressed content:
+
+```bash
+# Backend
+PENPOT_BINFILE_IMPORT_MAX_TEXT_ENTRY_SIZE: 20971520     # 20 MiB
+PENPOT_BINFILE_IMPORT_MAX_TEXT_TOTAL_SIZE: 524288000    # 500 MiB
+PENPOT_BINFILE_IMPORT_MAX_BINARY_ENTRY_SIZE: 104857600  # 100 MiB
+PENPOT_BINFILE_IMPORT_MAX_ZIP_ENTRIES: 500000
+```
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `PENPOT_BINFILE_IMPORT_MAX_TEXT_ENTRY_SIZE` | `20971520` (20 MiB) | Max size of one design data entry: a shape, page, component, color, typography or the token set |
+| `PENPOT_BINFILE_IMPORT_MAX_TEXT_TOTAL_SIZE` | `524288000` (500 MiB) | Max size of all the design data in one `.penpot` file, including the libraries exported with it |
+| `PENPOT_BINFILE_IMPORT_MAX_BINARY_ENTRY_SIZE` | `104857600` (100 MiB) | Max size of one image or other media object |
+| `PENPOT_BINFILE_IMPORT_MAX_ZIP_ENTRIES` | `500000` | Max number of entries in the `.penpot` archive. Each shape is one entry, so this is close to a limit on layers |
+
+Raise a limit only as far as your server's memory allows: the import reads each design data entry into memory. These limits apply to the current `.penpot` format. Files in the deprecated v1 format keep a fixed 100 MiB limit per media object.
+
 ## Frontend
 
 In comparison with backend, frontend only has a small number of runtime configuration
@@ -1132,6 +1307,9 @@ __Since version 2.0.0__
 - <code class="language-bash">enable-webhooks</code>: enables webhooks. More detail about this configuration in [webhooks section][6].
 - <code class="language-bash">enable-access-tokens</code>: enables access tokens. More detail about this configuration in [access tokens section][7].
 - <code class="language-bash">disable-google-fonts-provider</code>: disables the google fonts provider.
+- <code class="language-bash">disable-file-gc-scheduler</code>: stops scheduling new file-gc
+  maintenance jobs, which trim unreferenced file media and data fragments. Jobs already
+  queued still run.
 - <code class="language-bash">enable-link-preview</code>: enables Open Graph link previews for shared links.
   File names and dashboard thumbnails become readable by anyone holding the link, so only enable
   it if you accept that trade-off. More detail in the [link previews page][9].

@@ -12,6 +12,8 @@
    [app.db :as db]
    [app.http :as http]
    [app.rpc :as-alias rpc]
+   [app.rpc.commands.fonts :as fonts]
+   [app.rpc.commands.media :as media-cmd]
    [app.storage :as sto]
    [backend-tests.helpers :as th]
    [clojure.test :as t]
@@ -46,7 +48,7 @@
   "Writes `data` (byte array) to a tempfile and returns a map
   compatible with the upload-chunk :content parameter."
   [^bytes data mtype]
-  (let [tmp (fs/create-tempfile :dir "/tmp/penpot" :prefix "test-font-chunk-")]
+  (let [tmp (fs/create-tempfile :dir (th/get-test-tmp-dir) :prefix "test-font-chunk-")]
     (io/write* tmp data)
     {:filename "chunk"
      :path     tmp
@@ -83,6 +85,85 @@
                                             :content         mfile})]
           (t/is (nil? (:error out))))))
     session-id))
+
+(t/deftest concurrent-font-uploads-lock-sessions-in-a-stable-order
+  (let [profile (th/create-profile* 1)
+        ttf     (io/read* (io/resource "backend_tests/test_files/font-1.ttf"))
+        otf     (io/read* (io/resource "backend_tests/test_files/font-1.otf"))
+        sid-a   (upload-font-chunked! profile ttf "font/ttf" (* 4 1024 1024))
+        sid-b   (upload-font-chunked! profile otf "font/otf" (* 4 1024 1024))
+        entries (sort-by second [["font/ttf" sid-a] ["font/otf" sid-b]])
+        [[type-a id-a] [type-b id-b]] entries
+        first-map  (into (array-map) entries)
+        second-map (array-map type-a id-b type-b id-a)
+        expected-id (second (first entries))
+        first-thread (promise)
+        first-locked (promise)
+        release (promise)
+        second-started (promise)
+        paths (atom [])
+        first-call (atom true)
+        assemble media-cmd/assemble-chunks
+        await (fn [p]
+                (let [v (deref p 15000 ::timeout)]
+                  (when (= ::timeout v)
+                    (throw (ex-info "Timed out waiting for concurrent operation" {})))
+                  v))
+        run (fn [uploads]
+              (try
+                (db/tx-run! th/*system*
+                            (fn [cfg]
+                              (db/exec-one! cfg ["SET LOCAL lock_timeout = '10s'"])
+                              (#'fonts/prepare-font-data-from-uploads
+                               cfg {::rpc/profile-id (:id profile) :uploads uploads})))
+                (catch Throwable cause cause)))]
+    (with-redefs [media-cmd/assemble-chunks
+                  (fn [cfg owner session-id]
+                    (if (identical? (Thread/currentThread) (await first-thread))
+                      (let [result (assemble cfg owner session-id (constantly nil) (constantly nil))]
+                        (swap! paths conj (:path result))
+                        (when (compare-and-set! first-call true false)
+                          (deliver first-locked session-id)
+                          (await release))
+                        result)
+                      (do
+                        (deliver second-started [session-id (:pid (db/exec-one! cfg ["SELECT pg_backend_pid() AS pid"]))])
+                        (let [result (assemble cfg owner session-id (constantly nil) (constantly nil))]
+                          (swap! paths conj (:path result))
+                          result))))]
+      (let [first-run (future
+                        (deliver first-thread (Thread/currentThread))
+                        (run first-map))]
+        (try
+          (t/is (= expected-id (await first-locked)))
+          (let [second-run (future (run second-map))]
+            (try
+              (let [[session-id pid] (await second-started)]
+                (t/is (= expected-id session-id))
+                (when (= expected-id session-id)
+                  (let [deadline (+ (System/nanoTime) 5000000000)]
+                    (t/is (loop []
+                            (cond
+                              (:blocked (db/exec-one! th/*system*
+                                                      ["SELECT cardinality(pg_blocking_pids(?)) > 0 AS blocked" pid]))
+                              true
+                              (< (System/nanoTime) deadline) (recur)
+                              :else false))))))
+              (deliver release true)
+              (let [result (await first-run)
+                    other  (await second-run)]
+                (t/is (map? result))
+                (when (map? result)
+                  (t/is (= (vec ttf) (vec (io/read* (fs/file (get-in result [:data "font/ttf"]))))))
+                  (t/is (= (vec otf) (vec (io/read* (fs/file (get-in result [:data "font/otf"])))))))
+                (t/is (= :not-found (:type (ex-data other)))))
+              (finally
+                (deliver release true)
+                (await second-run))))
+          (finally
+            (deliver release true)
+            (await first-run)
+            (doseq [path @paths] (fs/delete path))))))))
 
 (defn- assert-font-variant-result
   "Checks that a successful create-font-variant result has valid UUIDs and
@@ -609,12 +690,12 @@
         (t/is (th/ex-of-type? (:error out) :validation))
         (t/is (th/ex-of-code? (:error out) :params-validation)))
 
-      ;; name with ' should fail
+      ;; name with " should fail
       (let [session-id (upload-font-chunked! prof data "font/ttf" (* 4 1024 1024))
             params {::th/type :create-font-variant
                     ::rpc/profile-id (:id prof)
                     :team-id team-id :font-id font-id
-                    :font-family "evil'name"
+                    :font-family "evil\"name"
                     :font-weight 400 :font-style "normal"
                     :uploads {"font/ttf" session-id}}
             out    (th/command! params)]
@@ -639,6 +720,17 @@
                     ::rpc/profile-id (:id prof)
                     :team-id team-id :font-id (uuid/custom 10 101)
                     :font-family "Source Sans Pro"
+                    :font-weight 400 :font-style "normal"
+                    :uploads {"font/ttf" session-id}}
+            out    (th/command! params)]
+        (t/is (th/success? out)))
+
+      ;; name with an apostrophe should succeed
+      (let [session-id (upload-font-chunked! prof data "font/ttf" (* 4 1024 1024))
+            params {::th/type :create-font-variant
+                    ::rpc/profile-id (:id prof)
+                    :team-id team-id :font-id (uuid/custom 10 103)
+                    :font-family "Suisse Int'l"
                     :font-weight 400 :font-style "normal"
                     :uploads {"font/ttf" session-id}}
             out    (th/command! params)]
@@ -672,11 +764,11 @@
         (t/is (th/ex-of-type? (:error out) :validation))
         (t/is (th/ex-of-code? (:error out) :params-validation)))
 
-      ;; rename with ' should fail
+      ;; rename with " should fail
       (let [params {::th/type :update-font
                     ::rpc/profile-id (:id prof)
                     :team-id team-id :id font-id
-                    :name "evil'name"}
+                    :name "evil\"name"}
             out    (th/command! params)]
         (t/is (not (th/success? out)))
         (t/is (th/ex-of-type? (:error out) :validation)))
@@ -686,6 +778,14 @@
                     ::rpc/profile-id (:id prof)
                     :team-id team-id :id font-id
                     :name "Valid Font Name"}
+            out    (th/command! params)]
+        (t/is (th/success? out)))
+
+      ;; rename with an apostrophe should succeed
+      (let [params {::th/type :update-font
+                    ::rpc/profile-id (:id prof)
+                    :team-id team-id :id font-id
+                    :name "Suisse Int'l"}
             out    (th/command! params)]
         (t/is (th/success? out))))))
 

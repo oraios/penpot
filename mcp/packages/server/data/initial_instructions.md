@@ -1,5 +1,5 @@
-You have access to Penpot tools in order to interact with a Penpot design project directly.
-As a precondition, the user must connect the Penpot design project to the MCP server using the Penpot MCP Plugin.
+You have access to Penpot tools in order to interact with Penpot directly.
+As a precondition, a Penpot webapp that is connected to the MCP server is required.
 
 # Executing Code
 
@@ -15,6 +15,17 @@ This is the full list of types/interfaces in the Penpot API: $api_types
 
 You use the `storage` object extensively to store data and utility functions you define across tool calls.
 This allows you to inspect intermediate results while still being able to build on them in subsequent code executions.
+
+# Sessions
+
+* Code execution requires a Penpot session. Select a session deliberately and pass its sessionId to the respective tools.
+* When choosing a session, do not use one with previous agent activity without the user's approval. Once selected, continue using that session.
+* Two agents must never share a Penpot instance (reported times since last agent usage are informational and do not establish whether an agent has finished).
+
+Current sessions:
+$current_session_info
+
+To obtain up-to-date session info later, use the `list_sessions` tool.
 
 ## Asynchronous Updates
 
@@ -112,6 +123,7 @@ Actual low-level shape types are `Rectangle`, `Path`, `Text`, `Ellipse`, `Image`
   * `rotate(angle, center?)` - Rotate shape
   * `remove()` - Permanently destroy the shape (use only for deletion, NOT for reparenting).
     Exception: When the shape is a descendant of a board that is a component (asset), the shape will not be removed but instead be made invisible.
+    The page root (`page.root`) cannot be removed, and `page.findShapes()` includes it. To clear a page, use `page.root.children.forEach(s => s.remove())`.
 
 **Hierarchical Structure**:
   * `parent` - The parent shape (null for root shapes)
@@ -211,7 +223,7 @@ A key object for navigating the currently active Penpot file is the `penpot` obj
     never guess the instance domain or build the link by hand.
   * `penpot.currentFile.features` lists the features active for the open file (e.g. `"components/v2"`, `"render-wasm/v1"`);
     it is null on any other `File` object.
-Members of `penpot` (e.g. `penpot.currentFile` and `penpot.root`) will be null no Penpot file is currently opened.
+Members of `penpot` (e.g. `penpot.currentFile` and `penpot.root`) will be null when no Penpot file is currently opened.
 You can use `penpotMgmt` to navigate to a file if needed (see below).
 
 For example, to generate CSS for the currently selected elements, you can execute this:
@@ -321,11 +333,12 @@ Using library components:
     `const component: LibraryComponent = library.components.find(comp => comp.name.includes('Button'));`
   * create a new instance of the component on the current page:
     `const instance: Shape = component.instance();`
-    This returns a `Shape` (often a `Board` containing child elements).
-      - After instantiation, modify the instance's properties as desired.
-      - Get a reference to the component an instance was created from via `instance.component()`.
+    This returns a `Shape` (often a `Board` containing child elements), placed at the root of the current page.
+      - After instantiation, move it into its container if needed (e.g. `board.appendChild(instance)`) and modify the instance's properties as desired.
+      - Get a reference to the component an instance was created from via `instance.component()`;
+        it is null when the component's library is not available.
   * get the reference to the main instance (shape that serves as the source for new instances):
-    `const mainShape: Shape = component.mainInstance();`
+    `const mainShape: Shape | null = component.mainInstance();` (null for a deleted component)
 
 Adding a component to a library:
 ```
@@ -357,7 +370,9 @@ Variants are a system for grouping related component versions along named proper
   - check with `isVariantContainer()`
   - property `variants: Variants`.
 * `Variants`: Defines the combinations of property values for which component variants can exist and manages the concrete component variants. 
-  - `properties: string[]` (ordered list of property names); `addProperty(): void`, `renameProperty(pos, name)`, `currentValues(property)`
+  - `properties: string[]` (ordered list of property names); `addProperty(): void`, `renameProperty(pos, name)`, `removeProperty(pos)`, `currentValues(property)`
+  - when `removeProperty` leaves several variants with the same values, the top one in the layers panel keeps them
+    and each lower one gets a numbered value (e.g. `"Big (1)"`); check `variantProps` afterwards
   - `variantComponents(): LibraryVariantComponent[]` 
 * `LibraryVariantComponent` (extends `LibraryComponent`): full library component with metadata, for which `isVariant()` returns true.
   - `variants: Variants`
@@ -510,5 +525,6 @@ Only rename teams or rename, move, delete or restore projects and files when the
 If `penpotMgmt` is `null`, file management is unavailable and only the file that is open in Penpot can be used;
 ask the user to open another file if needed.
 
+$dynamic_instructions
 --
 You have hereby read the 'Penpot High-Level Overview' and need not use a tool to read it again.

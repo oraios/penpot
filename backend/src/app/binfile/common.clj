@@ -20,6 +20,7 @@
    [app.common.schema :as sm]
    [app.common.time :as ct]
    [app.common.types.file :as ctf]
+   [app.common.types.team :as ctt]
    [app.common.uuid :as uuid]
    [app.common.weak :as weak]
    [app.config :as cf]
@@ -128,11 +129,157 @@
 (defn initial-state
   []
   {:storage-objects #{}
+   :storage-aliases {}
+   :storage-reference-index {}
+   :input-cache {}
    :files #{}})
 
 (defn collect-storage-objects
   [state items]
   (update state :storage-objects into xf-map-media-id items))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; STORAGE REFERENCES
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; The bucket of a storage object is decided by the reference that uses
+;; it, not by the label that the object carries in the file. If two
+;; references of different buckets share the same object, the object has
+;; to be separated in two objects, one per bucket.
+
+(def storage-bucket-by-kind
+  {:media     "file-media-object"
+   :thumbnail "file-object-thumbnail"})
+
+(def ^:private storage-reference-columns
+  {:media     [:media-id :thumbnail-id]
+   :thumbnail [:media-id]})
+
+(defn collect-storage-references
+  "Fold rows of `kind` into a map that associates every storage object id
+  with the set of buckets required by its references."
+  [references kind rows]
+  (let [bucket  (get storage-bucket-by-kind kind)
+        columns (get storage-reference-columns kind)]
+    (reduce
+     (fn [references row]
+       (reduce (fn [references column]
+                 (if-let [id (get row column)]
+                   (update references id (fnil conj #{}) bucket)
+                   references))
+               references
+               columns))
+     references
+     rows)))
+
+(defn assoc-storage-id
+  "Register the object id that resolves a reference, keyed by the object id
+  as it comes in the file and the bucket that the reference requires."
+  [state id bucket new-id]
+  (update state :index assoc [id bucket] new-id))
+
+(defn lookup-storage-id
+  [id bucket]
+  (get-in @*state* [:index [id bucket]]))
+
+(defn reference-storage-id
+  "Like `lookup-storage-id` but raises when the file does not provide an
+  object for that reference."
+  [id bucket]
+  (when id
+    (or (lookup-storage-id id bucket)
+        (ex/raise :type :validation
+                  :code :inconsistent-penpot-file
+                  :hint "the penpot file references a storage object that it does not contain"
+                  :storage-object-id (str id)
+                  :bucket bucket))))
+
+(defn resolve-storage-row
+  "Import side. Return `row` with every storage reference of `kind`
+  pointing at the object the bundle stored for it. Raises when the
+  bundle does not contain an object a reference uses."
+  [row kind]
+  (reduce (fn [row column]
+            (d/update-when row column #(reference-storage-id % (get storage-bucket-by-kind kind))))
+          row
+          (get storage-reference-columns kind)))
+
+(defn- register-storage-alias
+  [alias-id source-id bucket]
+  (vswap! *state* assoc-in [:storage-aliases alias-id]
+          {:source-id source-id :bucket bucket}))
+
+(defn resolve-storage-reference
+  "Export side. Return the object id to use for a reference that requires
+  `bucket`:
+
+  - if the object already has that bucket, the object itself;
+  - if not, an alive object with the same hash and that bucket, if any;
+  - if not, a copy of the object with the required bucket, which is emitted
+    in the bundle under a new object id.
+
+  Raises when the object can not be read at all, mirroring
+  `export-storage-objects`: a bundle that loses a reference must fail
+  loudly instead of carrying a null the import would reject."
+  [storage id bucket]
+  (when id
+    (or (get-in @*state* [:storage-reference-index [id bucket]])
+        (let [object (sto/get-object storage id {:include-deleted? true})
+              resolved
+              (cond
+                (nil? object)
+                (ex/raise :type :internal
+                          :code :storage-object-not-found
+                          :hint "the file references a storage object that can not be read"
+                          :storage-object-id (str id)
+                          :bucket bucket)
+
+                (= bucket (:bucket (meta object)))
+                (do
+                  (vswap! *state* update :storage-objects conj id)
+                  id)
+
+                :else
+                (if-let [twin (some->> {:hash (:hash (meta object))
+                                        :bucket bucket
+                                        :backend (:backend object)}
+                                       (sto/get-object-by-hash storage)
+                                       (#(when (sto/readable-object? storage %) %)))]
+                  (do
+                    (l/warn :hint "storage object with unexpected bucket; using the alive object with the same content"
+                            :storage-object-id (str id)
+                            :bucket bucket
+                            :replacement-id (str (:id twin))
+                            ::l/sync? true)
+                    (vswap! *state* update :storage-objects conj (:id twin))
+                    (:id twin))
+
+                  (let [alias-id (uuid/next)]
+                    (l/warn :hint "storage object with unexpected bucket; emitting a copy with the required bucket"
+                            :storage-object-id (str id)
+                            :bucket bucket
+                            :copy-id (str alias-id)
+                            ::l/sync? true)
+                    (register-storage-alias alias-id id bucket)
+                    (vswap! *state* update :storage-objects conj alias-id)
+                    alias-id)))]
+          (vswap! *state* assoc-in [:storage-reference-index [id bucket]] resolved)
+          resolved))))
+
+(defn resolve-storage-references
+  "Export side. Return `rows` with every storage reference of `kind`
+  pointing to an object of the required bucket."
+  [storage kind rows]
+  (let [bucket  (get storage-bucket-by-kind kind)
+        columns (get storage-reference-columns kind)]
+    (mapv (fn [row]
+            (reduce (fn [row column]
+                      (if (contains? row column)
+                        (update row column #(resolve-storage-reference storage % bucket))
+                        row))
+                    row
+                    columns))
+          rows)))
 
 (defn lookup-index
   [id]
@@ -241,8 +388,8 @@
   persists again touches the current object. Without `persist-after-migration?`
   the realized map is returned, which is what a read-only context can do.
   `get-file*` realizes the result when the caller asks for it."
-  [cfg {:keys [id] :as file} {:keys [persist-after-migration?]}]
-  (fdata/with-tracked-pointers cfg id
+  [cfg file {:keys [persist-after-migration?]}]
+  (fdata/with-tracked-pointers cfg
     (let [libs                (delay (get-resolved-file-libraries cfg file))
           ;; Capture the pointer layout before realizing: the migration
           ;; runs on plain data, and unchanged positions must keep their
@@ -511,17 +658,12 @@
 
 (defn get-file-permissions
   ([conn profile-id file-id]
-   (let [rows     (get-file-permissions* conn profile-id file-id)
-         is-owner (boolean (some :is-owner rows))
-         is-admin (boolean (some :is-admin rows))
-         can-edit (boolean (some :can-edit rows))]
+   (let [rows (get-file-permissions* conn profile-id file-id)]
      (when (seq rows)
-       {:type :membership
-        :is-owner is-owner
-        :is-admin (or is-owner is-admin)
-        :can-edit (or is-owner is-admin can-edit)
-        :can-read true
-        :is-logged (some? profile-id)})))
+       (assoc (ctt/derive-role-flags rows)
+              :type :membership
+              :can-read true
+              :is-logged (some? profile-id)))))
 
   ([conn profile-id file-id share-id]
    (let [perms  (get-file-permissions conn profile-id file-id)
@@ -788,9 +930,9 @@
                               (if-let [library (get-file cfg library-id :include-deleted? true)]
                                 ;; The library is read without `:realize?`, so its
                                 ;; `:components` may be a pointer map. Bind the
-                                ;; library's own loader: the absorb walks the
-                                ;; components and would raise without one.
-                                (cond-> (fdata/with-pointers cfg library-id
+                                ;; fragment loader: the absorb walks the components
+                                ;; and would raise without one.
+                                (cond-> (fdata/with-pointers cfg
                                           (ctf/absorb-assets data (:data library)))
                                   (= library-id (cfo/get-tokens-source data))
                                   (cfo/absorb-tokens-lib (:data library)))
@@ -825,46 +967,55 @@
 
 (defn process-file
   [cfg {:keys [id] :as file}]
-  (let [libs (delay (get-resolved-file-libraries cfg file))]
-    (-> file
-        (update :data (fn [fdata]
-                        (-> fdata
-                            (assoc :id id)
-                            (dissoc :recent-colors))))
-        (update :data (fn [fdata]
-                        (-> fdata
-                            (update :pages-index relink-shapes)
-                            (update :components relink-shapes)
-                            (update :media relink-media)
-                            (update :colors relink-colors)
-                            (d/without-nils))))
-        (fmg/migrate-file libs)
+  ;; The libraries are lazy now; a migration that walks them needs a
+  ;; fragment loader bound, and the pointers resolve with their own file id.
+  (fdata/with-pointers cfg
+    (let [libs (delay (get-resolved-file-libraries cfg file))]
+      (-> file
+          (update :data (fn [fdata]
+                          (-> fdata
+                              (assoc :id id)
+                              (dissoc :recent-colors))))
+          (update :data (fn [fdata]
+                          (-> fdata
+                              (update :pages-index relink-shapes)
+                              (update :components relink-shapes)
+                              (update :media relink-media)
+                              (update :colors relink-colors)
+                              (d/without-nils))))
+          (fmg/migrate-file libs)
 
-        ;; NOTE: this is necessary because when we just creating a new
-        ;; file from imported artifact or cloned file there are no
-        ;; migrations registered on the database, so we need to persist
-        ;; all of them, not only the applied
-        (vary-meta dissoc ::fmg/migrated))))
+          ;; NOTE: this is necessary because when we just creating a new
+          ;; file from imported artifact or cloned file there are no
+          ;; migrations registered on the database, so we need to persist
+          ;; all of them, not only the applied
+          (vary-meta dissoc ::fmg/migrated)))))
 
 (defn- encode-file
   [cfg {:keys [id features] :as file}]
-  (let [file (if (and (contains? features "fdata/objects-map")
-                      (:data file))
-               (fdata/enable-objects-map file)
-               file)
+  ;; One tracked set for both steps. Wrapping objects can produce a pointer
+  ;; (a loaded page whose fragment holds plain objects, i.e. a fragment
+  ;; written before the feature was enabled) and it must be persisted in the
+  ;; same pass that wraps the pages, not rely on `enable-pointer-map`
+  ;; tracking it afterwards.
+  (binding [pmap/*tracked* (pmap/create-tracked :inherit true)]
+    (let [file (if (and (contains? features "fdata/objects-map")
+                        (:data file))
+                 (fdata/enable-objects-map file)
+                 file)
 
-        file (if (and (contains? features "fdata/pointer-map")
-                      (:data file))
+          file (if (and (contains? features "fdata/pointer-map")
+                        (:data file))
+                 (fdata/enable-pointer-map file)
+                 file)]
 
-               (binding [pmap/*tracked* (pmap/create-tracked :inherit true)]
-                 (let [file (fdata/enable-pointer-map file)]
-                   (fdata/persist-pointers! cfg id)
-                   file))
-               file)]
+      (when (and (contains? features "fdata/pointer-map")
+                 (:data file))
+        (fdata/persist-pointers! cfg id))
 
-    (-> file
-        (d/update-when :features into-array)
-        (d/update-when :data blob/encode))))
+      (-> file
+          (d/update-when :features into-array)
+          (d/update-when :data blob/encode)))))
 
 (defn- file->params
   [file]
@@ -1068,19 +1219,17 @@
   all this libraries at the same time on processing file validation
   or file migration.
 
-  This still requires at least one library at time to be loaded while
-  access to it is performed, but it improves considerable not having
-  the need of loading all the libraries at the same time."
+  A library is read lazy: its pages stay as pointers until something
+  walks them. The pointer carries the file id of its own fragments in
+  the metadata, so it resolves itself; the consumer must have a
+  fragment loader bound (`fdata/with-pointers`) while it walks the
+  data."
   [{:keys [::db/conn] :as cfg} {:keys [id] :as file}]
   (let [library-ids (->> (get-file-libraries conn (:id file))
                          (map :id)
                          (cons (:id file)))
-        ;; Fragment rows are file-local and callers bind the loader of
-        ;; the file they work on, so each library realizes its pointers
-        ;; here, with its own id, before anything walks its data.
         load-fn     (fn [library-id]
-                      (->> (get-file cfg library-id :migrate? false)
-                           (fdata/realize-pointers cfg)))]
+                      (get-file cfg library-id :migrate? false))]
     (weak/loadable-weak-value-map library-ids load-fn {id file})))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;

@@ -461,6 +461,9 @@
       (cl/remove-all-fills variant-vec {:color clr/black :opacity 1})
       (when flex? (dwsl/create-layout-from-id variant-id :flex))
       (dwsh/update-shapes variant-vec #(merge % style-props))
+      ;; The container hugs the main, which cannot be fill inside it
+      (when flex?
+        (dwsh/update-shapes [main-instance-id] ctsl/toggle-fix-if-auto))
       (cl/add-stroke variant-vec stroke-props))
 
      (rx/of (define-variant-container variant-id main-instance-id component-id name))
@@ -810,7 +813,7 @@
                                                 (remove #(= (:id %) component-id))
                                                 (filter #(= (dm/get-in % [:variant-properties pos :value]) val))
                                                 (reverse))
-                    nearest-comp           (apply min-key #(ctv/distance target-props (:variant-properties %)) valid-comps)
+                    nearest-comp           (apply min-key #(ctv/properties-distance target-props (:variant-properties %)) valid-comps)
                     shape-parents          (cfh/get-parents-with-self objects (:parent-id shape))
                     nearest-comp-children  (cfh/get-children-with-self component-page-objects (:main-instance-id nearest-comp))
                     comps-nesting-loop?    (seq? (cfh/components-nesting-loop? nearest-comp-children shape-parents))

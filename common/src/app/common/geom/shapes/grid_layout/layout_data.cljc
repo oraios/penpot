@@ -122,10 +122,9 @@
   [track-list]
   (let [calc-tracks-total-frs
         (fn [acc {:keys [type value]}]
-          (let [value (max 1 value)]
-            (cond-> acc
-              (= type :flex)
-              (+ value))))]
+          (cond-> acc
+            (= type :flex)
+            (+ (max 1 value))))]
     (->> track-list (reduce calc-tracks-total-frs 0))))
 
 (defn tracks-total-autos
@@ -353,8 +352,12 @@
              (reduce
               (fn [alloc cell]
                 (let [shape-id (first (:shapes cell))
-                      from-idx (dec (get cell prop))
-                      to-idx (+ (dec (get cell prop)) (get cell prop-span))
+                      ;; A cell out of sync with the tracks can span past
+                      ;; the last one: keep the slice inside the tracks.
+                      from-idx (-> (dec (get cell prop))
+                                   (mth/clamp 0 (count track-list)))
+                      to-idx (-> (+ (dec (get cell prop)) (get cell prop-span))
+                                 (mth/clamp from-idx (count track-list)))
                       indexed-tracks (subvec (d/enumerate track-list) from-idx to-idx)
 
                       to-allocate
@@ -392,7 +395,10 @@
     (if (empty? tracks)
       min-fr
       (let [{:keys [size type value]} (first tracks)
-            min-fr (if (= type :flex) (max min-fr (/ size value)) min-fr)]
+            ;; A 0fr track takes no free space, so it sets no minimum
+            min-fr (if (and (= type :flex) (pos? value))
+                     (max min-fr (/ size value))
+                     min-fr)]
         (recur (rest tracks) (double min-fr))))))
 
 (defn calc-layout-data

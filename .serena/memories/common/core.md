@@ -17,13 +17,14 @@ Some legacy code violates this layering; do not copy those violations into new c
 
 ## Focused memory routing
 
-- URL construction on either runtime: `mem:common/uri` for relative-path resolution and preserving a deployment subpath.
-
 Model, schema, and persistence shape:
 - File/page/shape/component attr changes, import/export surfaces, inspector/codegen, and cross-module checklist: `mem:common/data-model-change-checklist`.
+- URL construction on either runtime: `mem:common/uri` for relative-path resolution and preserving a deployment subpath.
+- For organization and team permission rules shared across runtimes, start at `app.common.types.organization`.
+- Config and team feature flags, activation and persistence, file compatibility, and mixed-version rollout risks: `mem:common/feature-flags`.
 - Design token model, import/export and workspace application: `mem:common/tokens`.
 - Shared schema coercion, validators and build-mode resolution: `mem:common/schema`.
-- For organization and team permission rules shared across runtimes, start at `app.common.types.organization`.
+- Custom `:decode/json` on schemas consumed at the RPC/plugin boundary: type-safe decoders and the unhandled-500 trap: `mem:common/schema-json-decoding`.
 
 Geometry and layout:
 - Shape geometry invariants, coordinate drift and approximate comparisons: `mem:common/geometry`.

@@ -28,6 +28,7 @@ mod svg_attrs;
 mod svgraw;
 mod text;
 pub mod text_paths;
+mod text_presentation;
 mod transform;
 
 pub use blend::*;
@@ -127,7 +128,9 @@ impl Type {
             }) => {
                 corners::scale_corners(corners, value);
             }
-            Type::Frame(Frame { corners, layout }) => {
+            Type::Frame(Frame {
+                corners, layout, ..
+            }) => {
                 if let Some(corners) = corners {
                     corners::scale_corners(corners, value);
                 }
@@ -347,6 +350,15 @@ impl Shape {
 
     pub fn set_shape_type(&mut self, shape_type: Type) {
         self.shape_type = shape_type;
+        self.sync_text_fill_width();
+    }
+
+    /// Tells the text content whether its parent layout fills its width.
+    fn sync_text_fill_width(&mut self) {
+        let fill_width = self.is_layout_horizontal_fill();
+        if let Type::Text(text) = &mut self.shape_type {
+            text.set_fill_width(fill_width);
+        }
     }
 
     #[allow(dead_code)]
@@ -419,6 +431,21 @@ impl Shape {
     pub fn set_clip(&mut self, value: bool) {
         self.clip_content = value;
         self.invalidate_extrect();
+    }
+
+    /// Replaces the displayed grids of a board. Other shapes have no grids,
+    /// so it does nothing on them.
+    pub fn set_frame_grids(&mut self, grids: Vec<FrameGrid>) {
+        if let Type::Frame(frame) = &mut self.shape_type {
+            frame.grids = grids;
+        }
+    }
+
+    pub fn frame_grids(&self) -> &[FrameGrid] {
+        match &self.shape_type {
+            Type::Frame(frame) => &frame.grids,
+            _ => &[],
+        }
     }
 
     pub fn set_rotation(&mut self, angle: f32) {
@@ -517,6 +544,7 @@ impl Shape {
             z_index,
             align_self,
         });
+        self.sync_text_fill_width();
     }
 
     pub fn clear_layout(&mut self) {
@@ -524,6 +552,7 @@ impl Shape {
         if let Type::Frame(data) = &mut self.shape_type {
             data.layout = None;
         }
+        self.sync_text_fill_width();
     }
 
     // FIXME: These arguments could be grouped or simplified
@@ -1555,6 +1584,7 @@ impl Shape {
         if let Type::Text(old_text_content) = &self.shape_type {
             let new_text_content = TextContent::new(self.selrect, old_text_content.grow_type());
             self.shape_type = Type::Text(new_text_content);
+            self.sync_text_fill_width();
         }
     }
 
@@ -1853,6 +1883,10 @@ impl Shape {
         !self.fills.is_empty()
     }
 
+    pub fn has_only_image_fills(&self) -> bool {
+        has_only_image_fills(&self.fills)
+    }
+
     /// Whether this fill-less leaf paints its group's fills (SVG inheritance,
     /// broken by `fill="none"`).
     pub fn inherits_fills(&self) -> bool {
@@ -1876,61 +1910,6 @@ impl Shape {
             }
         }
         Vec::new()
-    }
-
-    /// Determines if this frame or group can be flattened (doesn't affect children visually)
-    /// A container can be flattened if it has no visual effects that affect its children
-    /// and doesn't render its own content (no fills/strokes)
-    pub fn can_flatten(&self) -> bool {
-        // Only frames and groups can be flattened
-        if !matches!(self.shape_type, Type::Frame(_) | Type::Group(_)) {
-            return false;
-        }
-
-        // Cannot flatten if it has visual effects that affect children:
-
-        if self.clip_content {
-            return false;
-        }
-
-        if !self.transform.is_identity() {
-            return false;
-        }
-
-        if self.opacity != 1.0 {
-            return false;
-        }
-
-        if self.blend_mode() != BlendMode::default() {
-            return false;
-        }
-
-        if self.blur.is_some() || self.background_blur.is_some() {
-            return false;
-        }
-
-        if !self.shadows.is_empty() {
-            return false;
-        }
-
-        if let Type::Group(group) = &self.shape_type {
-            if group.masked {
-                return false;
-            }
-        }
-
-        if self.hidden {
-            return false;
-        }
-
-        // If the container itself has fills/strokes, it renders something visible
-        // We cannot flatten containers that render their own background/border
-        // because they need to be rendered even if they don't affect children
-        if self.has_fills() || self.has_visible_strokes() {
-            return false;
-        }
-
-        true
     }
 
     /// Checks if this shape needs a layer for rendering due to visual effects
@@ -2137,14 +2116,19 @@ impl Shape {
     /// (`render_direct_frame_drop_shadow`) instead of filter surfaces and
     /// descendant silhouettes.
     ///
-    /// Requires at least one fill; fill opacity/type does not matter because the fast
-    /// path shadows the frame geometry as a solid mask.
+    /// Requires at least one fill; fill opacity does not matter because the fast
+    /// path shadows the frame geometry as a solid mask. Image-only fills take the
+    /// slow path so children over transparent image areas still cast.
     ///
     /// The fast path draws fill geometry only. On the slow path, visible strokes also
     /// contribute to the shadow silhouette, so frames with outer/center strokes can
-    /// look slightly narrower here. We keep them eligible anyway for performance.
+    /// look slightly narrower here.
     pub fn uses_direct_container_drop_shadow(&self, tree: ShapesPoolRef) -> bool {
         if !self.is_filled_frame() {
+            return false;
+        }
+        // Image fills can have alpha holes; the fast path would skip child silhouettes.
+        if self.has_only_image_fills() {
             return false;
         }
         if self.blend_mode() != BlendMode::default() {
@@ -2166,8 +2150,14 @@ impl Shape {
 
     /// When true, the container's own fill shadow mask is enough and descendant
     /// silhouettes can be skipped (same geometry assumption as the direct path).
+    /// A clipping frame covers its content wherever it goes; any other frame
+    /// needs every descendant inside it.
+    /// Image-only fills never cover: PNG alpha can leave holes over children.
     pub fn container_fill_covers_shadow_descendants(&self, tree: ShapesPoolRef) -> bool {
-        self.is_filled_frame() && self.descendants_contained_for_frame_shadow(tree, self.selrect())
+        self.is_filled_frame()
+            && !self.has_only_image_fills()
+            && (self.clip_content
+                || self.descendants_contained_for_frame_shadow(tree, self.selrect()))
     }
 
     fn is_filled_frame(&self) -> bool {
@@ -2811,7 +2801,7 @@ mod tests {
     }
 
     #[test]
-    fn frame_with_any_fill_uses_direct_container_drop_shadow() {
+    fn frame_with_solid_fill_uses_direct_container_drop_shadow() {
         for (fill, opacity) in [
             (Fill::Solid(SolidColor(skia::Color::WHITE)), 1.0),
             (
@@ -2823,6 +2813,17 @@ mod tests {
             let frame = pool.get(&frame_id).expect("frame");
             assert!(frame.uses_direct_container_drop_shadow(&pool));
         }
+    }
+
+    #[test]
+    fn frame_with_image_fill_rejects_direct_container_drop_shadow() {
+        let (pool, frame_id) = frame_with_fill_and_child(
+            Fill::Image(ImageFill::new(Uuid::new_v4(), 255, 64, 64, true)),
+            1.0,
+        );
+        let frame = pool.get(&frame_id).expect("frame");
+        assert!(!frame.uses_direct_container_drop_shadow(&pool));
+        assert!(!frame.container_fill_covers_shadow_descendants(&pool));
     }
 
     #[test]
@@ -2873,6 +2874,7 @@ mod tests {
 
         let frame = pool.get(&frame_id).expect("frame");
         assert!(frame.uses_direct_container_drop_shadow(&pool));
+        assert!(frame.container_fill_covers_shadow_descendants(&pool));
     }
 
     #[test]
